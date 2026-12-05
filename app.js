@@ -274,7 +274,8 @@ async function switchAccount(n, force) {
   const running = C.list.filter((c) => c.state === 'running' || c.state === 'waiting');
   if (running.length && !force) return new Promise((res) => sheet(`Stop ${running.length} running chat${running.length > 1 ? 's' : ''} and switch account?`, ['Stop and switch', 'Stay here'], async (i) => res(i === 0 ? await switchAccount(n, true) : false)));
   for (const c of running) { dropWaiter(c); if (!stopTurn(c)) stopTui(c); c.state = 'idle'; }
-  if (S.login) { try { S.login.kill('KILL'); } catch {} S.login = null; } loginUi('idle', '');
+  S.loginGen = (S.loginGen || 0) + 1;   // the killed login's exit handler must not mark the next account's sign-in as expired
+  if (S.login) { try { S.login.kill('KILL'); } catch {} S.login = null; } S.loginPid = null; S.authUrl = null; loginUi('idle', '');
   if (TT.pty) { const p = TT.pty; TT.pty = null; try { p.close(); } catch {} }
   clearTimeout(saveTimer); await (saveChain = saveChain.then(flushConvs).catch(() => {}));
   await stopLive();
