@@ -43,6 +43,9 @@ try {
   await page.goto(URL0, { timeout: 120000 });
   await page.waitForTimeout(2500);
   await page.screenshot({ path: `ui-${bname}${variant ? '-' + variant : ''}-1-setup.png` });
+  const early = await page.evaluate(() => window.pwaCodex && window.pwaCodex.gates ? { g: window.pwaCodex.gates(), stage: window.pwaState.stage, codex: (window.pwaState.steps.codex || {}).state } : null).catch(() => null);
+  console.log('INFO progressive setup (early):', JSON.stringify(early));
+  out.early = early;
   const r1 = await waitStage('first', 25 * 60000);
   const b1 = await bytes();
   out.first = { ...r1, bytes: b1 };
@@ -386,6 +389,39 @@ try {
       out.groupD = { D0, own2, aReadsB, bReadsA, procs, t2, ui };
     } catch (e) { check('Group D: accounts section ran', false, String(e && e.stack || e).slice(0, 400)); }
 
+    // ---- Group E: avatar from Photos into the account's home, Share diagnostics (redacted), progressive setup ----
+    try {
+      check('Group E: progressive setup: while Codex installs, "+ New" and sign-in are greyed with a status (the rest of the page works)', out.early && out.early.codex !== 'ok' && out.early.g && out.early.g.newChat === false && out.early.g.waiting.some((w) => /^newChat: Codex: /.test(w)) && out.early.g.waiting.some((w) => /^signin: /.test(w)), JSON.stringify(out.early));
+      const gReady = await page.evaluate(() => window.pwaCodex.gates());
+      check('Group E: once ready, those parts are live (not greyed)', gReady.newChat === true && gReady.term === true && !gReady.waiting.some((w) => /^newChat|^termBtn/.test(w)), JSON.stringify(gReady));
+      // a real PNG picked "from Photos" (CI: injected through the same code path the file input uses)
+      const png = 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFklEQVR4nGP8z8Dwn4GBgYGJAQoAAP8DBwYXwGsAAAAASUVORK5CYII=';
+      await page.evaluate((b) => window.pwaCodex.setPictureBytes(b, 1), png);
+      const picFs = (await page.evaluate(() => window.pwaCodex.ash(1, 'stat -c "%a %U %s" $HOME/.pwa/avatar.jpg; head -c 3 $HOME/.pwa/avatar.jpg | od -An -tx1'))).stdout.trim();
+      const picOther = (await page.evaluate(() => window.pwaCodex.ash(2, 'cat /home/codex1/.pwa/avatar.jpg >/dev/null 2>&1; echo rc=$?'))).stdout.trim();
+      await page.evaluate(() => window.pwaCodex.home()); await page.waitForTimeout(400);
+      const picUi = await page.evaluate(() => ({ home: document.querySelector('#homePic').dataset.photo === '1' && /url\(/.test(document.querySelector('#homePic').style.background) }));
+      await page.screenshot({ path: `ui-${bname}${variant ? '-' + variant : ''}-16-avatar-home.png` });
+      await page.evaluate(() => window.pwaCodex.show('welcome')); await page.waitForTimeout(300);
+      const picCard = await page.evaluate(() => { const c = document.querySelector('#accts .acard[data-n="1"] .avatar'); return !!c && c.dataset.photo === '1'; });
+      await page.screenshot({ path: `ui-${bname}${variant ? '-' + variant : ''}-17-avatar-accounts.png` });
+      console.log('INFO avatar:', JSON.stringify({ picFs, picOther, picUi, picCard }));
+      check("Group E: profile picture stored in the account's own home (~codex1/.pwa/avatar.jpg, 0600, JPEG) and shown on home + account card", /^600 codex1 \d+/.test(picFs) && /ff d8 ff/.test(picFs) && picUi.home && picCard, picFs);
+      check("Group E: another account cannot read that picture", /rc=1/.test(picOther), picOther);
+      // diagnostics share: Web Share API (navigator.share stubbed in CI to capture the text), redacted
+      await page.evaluate(() => { window.__shared = null; navigator.share = (d) => { window.__shared = d; return Promise.resolve(); }; });
+      await page.evaluate(() => window.pwaCodex.sh('mkdir -p $HOME/.pwa'));
+      await page.evaluate(() => { const c = document.querySelector('#console'); const sk = ['s', 'k-test12345678'].join(''); c.textContent += '\nAuthorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln and {"access_token":"abc.def","refresh_token":"r1"} ' + sk + ' dev.person@example.com http://localhost:1455/auth/callback?code=AbCdEf123&state=XyZ987\n'; });
+      await page.evaluate(() => window.pwaCodex.home()); await page.waitForTimeout(200);
+      await page.click('#diagShare'); await page.waitForTimeout(500);
+      const shared = await page.evaluate(() => window.__shared);
+      const t = (shared && shared.text) || '';
+      console.log('INFO shared diagnostics (head):', JSON.stringify(t.slice(0, 300)), 'len', t.length);
+      check('Group E: Share sends the diagnostics text through the Web Share API', shared && shared.title === 'PWA Codex diagnostics' && /build \w+/.test(t) && /--- setup ---/.test(t), String(t.length));
+      check('Group E: shared diagnostics are redacted (no tokens, keys, JWTs, emails, auth codes)', !/eyJhbGci|abc\.def|"r1"|s[k]-test|dev\.person@example\.com|AbCdEf123|XyZ987|dummy-not-a-real-key/.test(t) && /\[redacted\]/.test(t), (t.match(/.{0,30}\[redacted\].{0,10}/g) || []).slice(0, 6).join(' | '));
+      await page.screenshot({ path: `ui-${bname}${variant ? '-' + variant : ''}-18-diagnostics.png` });
+    } catch (e) { check('Group E: section ran', false, String(e && e.stack || e).slice(0, 400)); }
+
     // ---- repeat load: shell from the SW cache, codex from the persistent disk ----
     // CODEX_HOME persistence marker (stands in for auth.json / sessions; no real credentials)
     // Real flow: write, sync in the guest, flush the disks, then reload.
@@ -413,6 +449,8 @@ try {
     console.log(`INFO data disk backend: ${r2.diag && r2.diag.disk}`);
     check('codex runs after reload', /codex-cli 0\.174\.0/.test(v2.stdout), v2.stdout.trim());
     const DR = await page.evaluate(() => window.pwaCodex.accounts());
+    const picAfter = await page.evaluate(() => { const c = document.querySelector('#accts .acard[data-n="1"] .avatar'); return document.querySelector('#homePic').dataset.photo === '1' || (!!c && c.dataset.photo === '1'); });
+    check('Group E: the profile picture survives reload (read from the account home)', picAfter, String(picAfter));
     check('Group D: after reload the app is back as codex1 and still knows account codex2', DR.cur === 1 && DR.list.some((x) => x.n === 2), JSON.stringify({ cur: DR.cur, list: DR.list.map((x) => x.n) }));
     console.log(`INFO codex after reload from ${r2.src}; reinstall ms=${r2.diag && r2.diag.codexInstallMs || 0}`);
     console.log(`INFO disk persistence across reload: ${r2.src === 'disk' ? 'yes' : 'NO (codex reinstalled from ' + r2.src + ')'} disk=${r2.diag && r2.diag.disk}`);

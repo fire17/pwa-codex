@@ -81,6 +81,10 @@
   #wversion { font-size:12px; color:var(--dim); text-align:center; padding-top:28px; overflow-wrap:anywhere; } /* :226-228 12sp DIM pad 28 */
   /* account card (MainActivity.card, :383-417): radius 18, padding 18/14, avatar 40dp, name 16sp bold, meta 13sp DIM */
   .acard { display:block; width:100%; text-align:left; background:var(--card); border-radius:18px; padding:14px 18px; margin-bottom:12px; }
+  .wait { opacity:.38; filter:grayscale(1); }                                                           /* progressive setup: not ready yet */
+  #limits.wait::after { content:attr(data-why); display:block; font-size:12px; color:var(--dim); padding-top:6px; }
+  .why { font-size:11px; color:var(--dim); text-align:center; min-height:0; }
+  #homePic { cursor:pointer; }
   .avatar { border-radius:50%; display:inline-flex; align-items:center; justify-content:center; color:#fff; font-weight:700; flex:none; overflow:hidden; }
   .av40 { width:40px; height:40px; margin-right:12px; } .av36 { width:36px; height:36px; margin-right:12px; }
   .acard .nm { font-size:16px; font-weight:700; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
@@ -275,7 +279,7 @@
     </div>
     <div id="homeTokens"></div>
     <div id="homeVersion"></div>
-    <button id="diagLink">Run diagnostics</button>
+    <div class="row" style="justify-content:center;gap:8px"><button id="diagLink">Run diagnostics</button><button class="pill sm" id="diagShare">Share</button></div>
     <section id="diagBox" hidden><pre id="console"></pre>
       <div class="row"><input type="text" id="termIn" placeholder="shell command" autocapitalize="off" spellcheck="false"><button class="pill" id="termRun">Run</button></div></section>
   </div></div>
@@ -287,7 +291,7 @@
     <button class="chip" id="termBtn">Terminal</button><button id="expand" aria-label="Show details">⊕</button></div>
   <div id="chips"><button class="chip" id="modelChip">model ▾</button><button class="chip" id="effortChip">effort ▾</button></div>
   <div id="msgs"></div>
-  <div id="statusLine"></div>
+  <div id="statusLine"></div><div id="liveWhy" class="why"></div>
   <div id="chatGate"></div>
   <div id="composer"><textarea id="input" placeholder="Ask Codex…" rows="1"></textarea><button class="pill white" id="send" disabled>Send</button></div>
 </section>
@@ -302,7 +306,7 @@
 </section>
 
 <div id="sheet" hidden><div class="box"><h3 id="sheetTitle"></h3><div id="sheetItems"></div><button class="cancel" id="sheetCancel">Cancel</button></div></div>
-<span id="diag" hidden></span><span id="ka" hidden></span>
+<input type="file" id="picFile" accept="image/*" hidden><span id="diag" hidden></span><span id="ka" hidden></span>
 <script>
   // Service worker: offline shell + cross-origin isolation headers (coi-serviceworker pattern).
   if ('serviceWorker' in navigator) {

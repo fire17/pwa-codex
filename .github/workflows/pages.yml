@@ -9,9 +9,11 @@ on:
 
 permissions: {}
 
+# A new push queues behind the running run (never cancels it). GitHub keeps one PENDING run per group:
+# a third push replaces the queued one, not the running one. Deploy stays serialized by this group.
 concurrency:
   group: pwa-codex-pages
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   # unkernel is younger than the 3-week dependency rule: owner waiver for this app (2026-12-05).

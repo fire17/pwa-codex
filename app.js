@@ -57,6 +57,18 @@ function renderGates() {
   $('#send').disabled = running && !typed ? false : !(ok('codex') && S.signedIn && c && !running && typed);
   $('#chatGate').textContent = !ok('codex') ? 'Setting up…' : S.relay && !S.relay.url ? 'Internet relay is offline: chat needs it.' : !S.signedIn ? 'Sign in to start chatting' : '';
   $('#convLine').textContent = S.relay && !S.relay.url ? 'Internet relay is offline: chat needs it' : !ok('codex') ? 'Codex: ' + ((S.steps.codex && S.steps.codex.text) || 'preparing…') : '';
+  // each feature is live as soon as its own parts are; otherwise greyed with what it waits for
+  const st = (k) => (S.steps[k] && S.steps[k].text) || 'waiting…';
+  const gate = (sel, ready, why) => { const el = $(sel); if (!el) return; el.classList.toggle('wait', !ready); el.dataset.why = ready ? '' : why; el.title = ready ? '' : why; };
+  gate('#termBtn', ok('tmux') || ok('linux'), 'Linux: ' + st('linux'));
+  gate('#newChat', ok('codex'), 'Codex: ' + st('codex'));
+  gate('#signin', ok('codex') && S.relay && S.relay.url, !ok('codex') ? 'Codex: ' + st('codex') : 'Relay: ' + st('net'));
+  gate('#limits', ok('codex') && S.signedIn, !ok('codex') ? 'Codex: ' + st('codex') : 'Sign in to see limits');
+  gate('#modelChip', ok('codex') && S.signedIn, 'Codex: ' + st('codex'));
+  gate('#effortChip', ok('codex') && S.signedIn, 'Codex: ' + st('codex'));
+  const tw = $('#termWhy'); if (tw) tw.textContent = ok('tmux') ? '' : S.steps.tmux ? 'tmux: ' + st('tmux') : '';
+  const lw = $('#liveWhy'); if (lw) lw.textContent = !C.cur || L.ok || !S.steps.live ? '' : 'Live stream: ' + st('live') + ' (chat still works)';
+  S.gates = { term: ok('tmux') || ok('linux'), newChat: ok('codex'), signin: !!(ok('codex') && S.relay && S.relay.url), limits: !!(ok('codex') && S.signedIn) };
 }
 function diag() {
   const d = S.diag;
@@ -194,7 +206,7 @@ async function boot() {
   S.diag.boot = Math.round(performance.now() - t0); diag();
   step('linux', 'ok', 'Alpine ' + ready.stdout.trim());
   S.stage = 'linux';
-  try { await setupAccounts(); } catch (e) { S.diag.accountsError = String(e && e.message || e); A.ready = false; }
+  try { await setupAccounts(); loadPics().catch(() => {}); } catch (e) { S.diag.accountsError = String(e && e.message || e); A.ready = false; }
   await loadConvs();
   await runCodexStep();
   await restoreAuth();
@@ -286,7 +298,7 @@ async function switchAccount(n, force) {
   const inf = A.info[n]; S.account = (inf && inf.acct) || null; S.limits = inf && inf.snap ? { snap: inf.snap, at: 0 } : null; limitPlaceholders();
   await loadConvs(); await restoreAuth(n); await refreshLogin();
   if (ENGINE === 'tui') ensureTmux();
-  renderAccounts(); diag();
+  await loadPic(n).catch(() => {}); renderAccounts(); renderAccount(); diag();
   return true;
 }
 async function openAccount(n) { if (await switchAccount(n)) show(S.signedIn ? 'home' : 'welcome'); }
@@ -413,7 +425,7 @@ function renderAccount() {   // APK home header: one name line (22sp) + one acco
   const x = A.list.find((y) => y.n === A.cur);
   const title = cardTitle(a, x);
   const key = a.userId || a.email || title;   // Avatar.initials: color from userId, else email (Avatar.java:232)
-  avatar($('#homePic'), title, 36, key);
+  acctPic($('#homePic'), A.cur, title, 36, key);
   $('#homeName').textContent = title;
   const line = [a.plan && capw(a.plan) + ' plan', a.name && a.email ? a.name : ''].filter(Boolean).join(' · ');
   $('#homeAccount').textContent = line; $('#homeAccount').hidden = !line;
@@ -450,7 +462,40 @@ function renderAccounts() {
   const nIn = A.list.filter((x) => x.signedIn).length;
   $('#subtitle').textContent = nIn ? 'Your accounts' : 'Codex, running on your phone.';
 }
-function acctPic(el, n, title, px, key) { avatar(el, title, px, key); }
+const PICS = new Map();   // n -> object URL of ~codexN/.pwa/avatar.jpg (read as that user)
+function acctPic(el, n, title, px, key) {
+  avatar(el, title, px, key);
+  const u = PICS.get(n);
+  if (u) { el.textContent = ''; el.style.background = `center/cover no-repeat url("${u}")`; el.dataset.photo = '1'; } else delete el.dataset.photo;
+}
+async function loadPic(n) {
+  const a = acctOf(n); if (!a || !S.vm) return null;
+  const r = await aexec('cat', [a.home + '/.pwa/avatar.jpg'], { encoding: 'buffer' }, a).catch(() => null);
+  const old = PICS.get(n); if (old) URL.revokeObjectURL(old);
+  if (r && r.exitCode === 0 && r.stdout.length > 100) PICS.set(n, URL.createObjectURL(new Blob([r.stdout], { type: 'image/jpeg' }))); else PICS.delete(n);
+  return PICS.get(n) || null;
+}
+async function loadPics() { for (const x of A.list) await loadPic(x.n); renderAccounts(); renderAccount(); }
+// downscale to 256 px (center crop) as JPEG, then write as the account user into its own home
+async function shrinkImage(file, px = 256) {
+  const img = await createImageBitmap(file);
+  const side = Math.min(img.width, img.height), cv = document.createElement('canvas'); cv.width = cv.height = px;
+  cv.getContext('2d').drawImage(img, (img.width - side) / 2, (img.height - side) / 2, side, side, 0, 0, px, px);
+  return new Uint8Array(await (await new Promise((res) => cv.toBlob(res, 'image/jpeg', 0.85))).arrayBuffer());
+}
+async function setPicture(file, n = A.cur) {
+  const a = acctOf(n); if (!a) return false;
+  const bytes = await shrinkImage(file);
+  const p = await aspawn('sh', ['-c', 'mkdir -p "$HOME/.pwa" && cat > "$HOME/.pwa/avatar.jpg.tmp" && mv "$HOME/.pwa/avatar.jpg.tmp" "$HOME/.pwa/avatar.jpg"'], { pty: false }, a);
+  p.stdout.cancel().catch(() => {}); p.stderr.cancel().catch(() => {});
+  const w = p.stdin.getWriter(); await w.write(bytes); await w.close(); await p.ended;
+  await syncDisk(); await loadPic(n); renderAccounts(); renderAccount(); return true;
+}
+async function removePicture(n = A.cur) { await sh('rm -f "$HOME/.pwa/avatar.jpg"', {}, acctOf(n)); await loadPic(n); renderAccounts(); renderAccount(); }
+function pickPicture() {
+  const has = PICS.has(A.cur);
+  sheet('Profile picture', has ? ['Choose from Photos', 'Remove picture'] : ['Choose from Photos'], (i) => { if (i === 1) removePicture(); else $('#picFile').click(); });
+}
 // cards of the other accounts: account/read + rate limits through a short app-server run AS that account (never the current one's files)
 async function fetchCards() {
   if (S.cardsBusy || !A.ready || Date.now() - (S.cardsAt || 0) < 60000) return; S.cardsBusy = true; S.cardsAt = Date.now();
@@ -1122,6 +1167,7 @@ window.pwaCodex.ensureUser = (n) => ensureUser(n);
 window.pwaCodex.switchAccount = (n, force) => switchAccount(n, force);
 window.pwaCodex.ash = (n, cmd, o = {}) => sh(cmd, { timeout: 120000, ...o }, acctOf(n));
 window.pwaCodex.setAccountInfo = (n, inf) => { A.info[n] = { ...(A.info[n] || {}), ...inf }; renderAccounts(); };   // CI screenshot only (demo bars)
+window.pwaCodex.gates = () => ({ ...S.gates, waiting: [...document.querySelectorAll('.wait')].map((e) => e.id + ': ' + e.dataset.why) });
 window.pwaCodex.turnCap = () => ({ cap: turnCap(), ram: S.vm && S.vm.memoryMiB, active: RUN.active, waiting: RUN.waiters.length });
 window.pwaCodex.items = async (id) => { const c = C.list.find((x) => x.id === id); if (!c) return []; await loadItems(c); return c.items.map((x) => ({ c: x.c, t: String(x.t).slice(0, 400), ...(x.h ? { h: x.h } : {}), ...(x.d ? { d: String(x.d).slice(-400) } : {}) })); };
 window.pwaCodex.humanError = (s) => humanError(s);
@@ -1763,7 +1809,35 @@ $('#chatBack').onclick = () => { C.cur = null; show('home'); };
 $('#modelChip').onclick = () => pickModel();
 $('#effortChip').onclick = () => pickEffort();
 $('#expand').onclick = () => { const c = C.cur; if (!c) return; c.collapsed = !c.collapsed; saveConvs(); renderChatState(); };
-$('#gear').onclick = () => sheet('Settings', ['Run diagnostics', 'Sign out'], (i) => (i === 0 ? toggleDiag() : signOut()));
+$('#gear').onclick = () => sheet('Settings', ['Profile picture', 'Run diagnostics', 'Share diagnostics', 'Sign out'], (i) => [pickPicture, toggleDiag, shareDiag, signOut][i]());
+$('#homePic').onclick = () => pickPicture();
+$('#picFile').addEventListener('change', async (e) => { const f = e.target.files && e.target.files[0]; e.target.value = ''; if (f) { try { await setPicture(f); } catch (err) { S.diag.picError = String(err && err.message || err); } } });
+$('#diagShare').onclick = () => shareDiag();
+window.pwaCodex.diagText = () => diagText(); window.pwaCodex.redact = (t) => redact(t);
+window.pwaCodex.setPictureBytes = async (b64, n) => setPicture(new Blob([Uint8Array.from(atob(b64), (c) => c.charCodeAt(0))], { type: 'image/png' }), n || A.cur);
+window.pwaCodex.shareDiag = () => shareDiag(); window.pwaCodex.lastShare = () => S.lastShare;
+// Diagnostics.redact (Diagnostics.java:26-29) plus JSON token fields, JWTs, Authorization headers, emails, account ids, code/state params
+const SECRET_RE = /(?:"(?:access_token|refresh_token|id_token|api_key|OPENAI_API_KEY|token|secret|password|account_id|accountId|userId|user_id|email)"\s*:\s*"[^"]*")|(?:(?:token|secret|key|bearer|authorization|password|cookie|session)[ \t]*[=:][ \t]*\S+)|(?:bearer\s+[A-Za-z0-9._~+\/=-]{8,})|(?:ey[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+\.?[A-Za-z0-9_-]*)|(?:s[k]-[A-Za-z0-9_-]{6,})|(?:[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})|(?:\b(?:code|state|code_challenge|code_verifier)=[^&\s"']+)/gi;
+function redact(t) { return String(t || '').replace(SECRET_RE, (m) => { const k = /^"([^"]+)"/.exec(m) || /^(code|state|code_challenge|code_verifier)=/i.exec(m); return k ? (k[0].startsWith('"') ? `"${k[1]}":"[redacted]"` : k[1] + '=[redacted]') : '[redacted]'; }); }
+function diagText() {
+  const d = { ...S.diag }; delete d.loginExit;   // login transcripts carry codes; the redacted tail is enough
+  const st = STEPS.map(([k, n]) => `${n}: ${(S.steps[k] && S.steps[k].state) || '-'} ${(S.steps[k] && S.steps[k].text) || ''}`.trim()).join('\n');
+  const conv = C.list.map((c) => `${c.state}${c.closed ? ' (closed)' : ''}${c.live ? ' live' : ''}${c.engine ? ' ' + c.engine : ''}`).join(', ');
+  const t = ['PWA Codex diagnostics', new Date().toISOString(), 'build ' + BUILD + ' · ' + (S.codexVersion || '?'), navigator.userAgent,
+    'standalone ' + STANDALONE + ' · COI ' + self.crossOriginIsolated + ' · screen ' + innerWidth + 'x' + innerHeight,
+    'accounts ' + A.list.length + ' · current codex' + A.cur + ' · signed in ' + !!S.signedIn, '', '--- setup ---', st, '', '--- chats ---', conv || '(none)',
+    '', '--- live ---', JSON.stringify({ ok: L.ok, transport: L.transport, error: L.error, tries: L.tries, counts: L.counts }), '', '--- diag ---', JSON.stringify(d, null, 1),
+    '', '--- console (tail) ---', $('#console').textContent.slice(-6000)].join('\n');
+  return redact(t);
+}
+async function shareDiag() {
+  const text = diagText(); S.lastShare = text;
+  try {
+    if (navigator.share) { await navigator.share({ title: 'PWA Codex diagnostics', text }); return 'shared'; }
+  } catch (e) { if (e && e.name === 'AbortError') return 'cancelled'; }
+  try { await navigator.clipboard.writeText(text); $('#diagShare').textContent = 'Copied ✓'; setTimeout(() => { $('#diagShare').textContent = 'Share'; }, 2000); return 'copied'; }
+  catch { const b = new Blob([text], { type: 'text/plain' }); const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(b), download: 'pwa-codex-diagnostics.txt' }); a.click(); return 'downloaded'; }
+}
 function toggleDiag() { $('#diagBox').hidden = !$('#diagBox').hidden; if (!$('#diagBox').hidden) $('#diagBox').scrollIntoView({ block: 'start' }); }
 $('#diagLink').onclick = toggleDiag;
 $('#termRun').onclick = async () => { const c = $('#termIn').value; if (!c) return; log('\n$ ' + c + '\n'); const r = await sh(c).catch((e) => ({ stdout: '', stderr: String(e) })); log(r.stdout + r.stderr); };
