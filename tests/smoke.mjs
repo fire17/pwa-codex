@@ -108,7 +108,8 @@ try {
 
     // ---- repeat load: shell from the SW cache, codex from the persistent disk ----
     // CODEX_HOME persistence marker (stands in for auth.json / sessions; no real credentials)
-    await page.evaluate(() => window.pwaCodex.sh('mkdir -p ~/.codex && echo persist-test-$RANDOM > ~/.codex/pwa-persist-test && cat ~/.codex/pwa-persist-test'));
+    // Real flow: write, sync in the guest, flush the disks, then reload.
+    await page.evaluate(() => window.pwaCodex.sh('mkdir -p ~/.codex && echo persist-test-$RANDOM > ~/.codex/pwa-persist-test && sync && cat ~/.codex/pwa-persist-test'));
     const marker1 = (await page.evaluate(() => window.pwaCodex.sh('cat ~/.codex/pwa-persist-test'))).stdout.trim();
     const pre = await page.evaluate(async () => {
       const synced = await window.pwaCodex.vm.sync({ timeout: 60000 }).catch((e) => 'err ' + e);
@@ -129,6 +130,7 @@ try {
     const marker2 = (await page.evaluate(() => window.pwaCodex.sh('cat ~/.codex/pwa-persist-test 2>&1'))).stdout.trim();
     check('CODEX_HOME survives reload (data disk)', marker1 && marker1 === marker2, `${marker1} -> ${marker2}`);
     const v2 = await page.evaluate(() => window.pwaCodex.sh('codex --version'));
+    console.log(`INFO data disk backend: ${r2.diag && r2.diag.disk}`);
     check('codex runs after reload', /codex-cli 0\.174\.0/.test(v2.stdout), v2.stdout.trim());
     console.log(`INFO codex after reload from ${r2.src}; reinstall ms=${r2.diag && r2.diag.codexInstallMs || 0}`);
     console.log(`INFO disk persistence across reload: ${r2.src === 'disk' ? 'yes' : 'NO (codex reinstalled from ' + r2.src + ')'} disk=${r2.diag && r2.diag.disk}`);

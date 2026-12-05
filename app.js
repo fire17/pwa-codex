@@ -26,7 +26,7 @@ function renderGates() {
 function diag() {
   const d = S.diag;
   $('#diag').textContent = [`build ${BUILD}`, d.ram && `RAM ${d.ram} MiB`, d.disk && `disk ${d.disk}`, `COI ${self.crossOriginIsolated ? 'on' : 'off'}`,
-    d.relay && `net ${d.relay}`, d.boot && `boot ${d.boot} ms`, d.codexInstallMs && `codex ${d.codexFrom} ${(d.codexInstallMs / 1000).toFixed(1)} s`].filter(Boolean).join(' · ');
+    d.relay && `net ${d.relay}`, d.authBackup && `auth ${d.authBackup}`, d.boot && `boot ${d.boot} ms`, d.codexInstallMs && `codex ${d.codexFrom} ${(d.codexInstallMs / 1000).toFixed(1)} s`].filter(Boolean).join(' · ');
 }
 const log = (m) => { const p = $('#console'); p.textContent = (p.textContent + m).slice(-40000); };
 
@@ -80,6 +80,7 @@ async function resolveRelay() {
 }
 
 // ---------- boot ----------
+const IS_WEBKIT = /AppleWebKit/.test(navigator.userAgent) && !/Chrome|Chromium|Edg\//.test(navigator.userAgent) || /iPhone|iPad|iPod/.test(navigator.userAgent);
 const MEM_LADDER = [2048, 1536, 1024, 768, 512, 384];   // never below 384: 256 MiB OOMs codex exec
 async function boot() {
   if (typeof WebAssembly.Suspending !== 'function') {
@@ -100,7 +101,8 @@ async function boot() {
   if (navigator.locks) haveLock = await new Promise((res) => navigator.locks.request('pwa-codex-disk', { ifAvailable: true }, (l) => { res(!!l); return l ? new Promise(() => {}) : null; }));
   const DISK = 1536 * 1024 * 1024;
   const plans = [
-    haveLock && qs.get('disk') !== 'idb' && { worker: true, disk: 'opfs', disks: [{ kind: 'data', template: 'bundled', backend: 'opfs', size: DISK }] },
+    // WebKit (all iOS browsers) drops recent OPFS writes across a reload (CI, run 47554212377); IndexedDB holds them.
+    haveLock && qs.get('disk') !== 'idb' && (qs.get('disk') === 'opfs' || !IS_WEBKIT) && { worker: true, disk: 'opfs', disks: [{ kind: 'data', template: 'bundled', backend: 'opfs', size: DISK }] },
     haveLock && { worker: true, disk: 'idb', disks: [{ kind: 'data', template: 'bundled', backend: 'idb', size: DISK }] },
     { worker: true, disk: 'memory', disks: [] },
     { worker: false, disk: 'memory', disks: [] },
@@ -125,6 +127,7 @@ async function boot() {
   step('linux', 'ok', 'Alpine ' + ready.stdout.trim());
   S.stage = 'linux';
   await ensureCodex();
+  await restoreAuth();
   await refreshLogin();
   S.stage = 'ready';
 }
@@ -190,9 +193,33 @@ async function refreshLogin() {
   S.signedIn = r.exitCode === 0;
   step('account', S.signedIn ? 'ok' : 'idle', S.signedIn ? (r.stdout + r.stderr).trim().split('\n').pop() : 'not signed in');
   $('#signinCard').hidden = S.signedIn; $('#signout').hidden = !S.signedIn; $('#limits').hidden = !S.signedIn;
-  if (S.signedIn) refreshLimits();
+  if (S.signedIn) { refreshLimits(); backupAuth(); }
   if (S.signedIn && was === false) notify('Signed in to Codex', 'You can go back to PWA Codex now.');
 }
+
+// ---------- auth backup: ~/.codex/auth.json mirrored to this origin's IndexedDB (never logged or shown) ----------
+function kv(mode, fn) {
+  return new Promise((res, rej) => { const o = indexedDB.open('pwa-codex-kv', 1);
+    o.onupgradeneeded = () => o.result.createObjectStore('kv');
+    o.onerror = () => rej(o.error);
+    o.onsuccess = () => { const tx = o.result.transaction('kv', mode); const r = fn(tx.objectStore('kv')); tx.oncomplete = () => res(r && r.result); tx.onerror = () => rej(tx.error); }; });
+}
+async function backupAuth() {
+  try { const r = await S.vm.exec('cat', ['/home/user/.codex/auth.json'], { encoding: 'buffer' });
+    if (r.exitCode === 0 && r.stdout.length > 10) { await kv('readwrite', (st) => st.put(r.stdout, 'auth.json')); S.diag.authBackup = 'saved'; } } catch {}
+}
+async function restoreAuth() {
+  try {
+    const have = await S.vm.exec('sh', ['-c', 'test -s /home/user/.codex/auth.json && echo Y']);
+    if (have.stdout.includes('Y')) return false;
+    const b = await kv('readonly', (st) => st.get('auth.json'));
+    if (!b || !b.length) return false;
+    const p = await S.vm.spawn('sh', ['-c', 'umask 077; mkdir -p /home/user/.codex && cat > /home/user/.codex/auth.json'], { pty: false });
+    p.stdout.cancel(); p.stderr.cancel(); const w = p.stdin.getWriter(); await w.write(b); await w.close(); await p.ended;
+    await syncDisk(); S.diag.authBackup = 'restored'; return true;
+  } catch { return false; }
+}
+async function forgetAuth() { try { await kv('readwrite', (st) => st.delete('auth.json')); } catch {} }
 
 // ---------- codex app-server (JSON-RPC, one object per line, over stdio) ----------
 async function appServer(calls, timeoutMs = 60000) {
@@ -420,7 +447,7 @@ $('#finish').onclick = () => pasteFromClipboard().catch((e) => loginUi('back', S
 $('#manualToggle').onclick = () => { S.showManual = true; loginUi(S.loginPhase); };
 $('#pasteGo').onclick = () => forwardCallback($('#paste').value).catch((e) => ($('#loginMsg').textContent = String(e.message || e)));
 $('#paste').addEventListener('input', () => { if (parseCallback($('#paste').value)) forwardCallback($('#paste').value); });
-$('#signout').onclick = async () => { await S.vm.exec('codex', ['logout']).catch(() => {}); await refreshLogin(); loginUi('idle', ''); };
+$('#signout').onclick = async () => { await S.vm.exec('codex', ['logout']).catch(() => {}); await forgetAuth(); await syncDisk(); await refreshLogin(); loginUi('idle', ''); };
 $('#limitsRefresh').onclick = () => refreshLimits();
 window.pwaCodex.appServer = appServer; window.pwaCodex.refreshLimits = refreshLimits;
 $('#send').onclick = send;

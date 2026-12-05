@@ -106,20 +106,20 @@ jobs:
           sleep 3
           rc=0
           node smoke.mjs ${{ matrix.browser }} 2>&1 | tee smoke.log || rc=$?
-          if [ "${{ matrix.browser }}" = webkit ]; then node smoke.mjs webkit idb 2>&1 | tee smoke-idb.log || echo 'webkit idb variant failed (diagnostic only)'; fi
+          if [ "${{ matrix.browser }}" = webkit ]; then node smoke.mjs webkit opfs 2>&1 | tee smoke-opfs.log || echo 'webkit forced-OPFS variant failed (diagnostic only)'; fi
           exit $rc
       - name: Summary
         if: always()
         working-directory: tests
         run: |
-          { echo "## ${{ matrix.browser }}"; echo '```'; grep -hE '^(RESULT|FIRST|REPEAT|PASS|FAIL|INFO)' smoke.log smoke-idb.log || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          { echo "## ${{ matrix.browser }}"; echo '```'; grep -hE '^(RESULT|FIRST|REPEAT|PASS|FAIL|INFO)' smoke.log smoke-opfs.log || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: smoke-${{ matrix.browser }}
           path: |
             tests/smoke.log
-            tests/smoke-idb.log
+            tests/smoke-opfs.log
             tests/smoke-*.json
             tests/*.png
             tests/serve.log
