@@ -677,8 +677,14 @@ window.pwaCodex.WsRpc = WsRpc;
 
 // ---------- usage limits (MainActivity.showUsage/addWindow/miniBar) ----------
 function fmtWindow(w, fallback) {
-  if (!w) return null;
-  const mins = w.windowDurationMins ?? w.windowMins;
+  if (!w || typeof w !== 'object') return null;
+  const num = (v) => (v == null || v === '' ? null : Number(v));
+  const used = num(w.usedPercent ?? w.used_percent ?? w.percentUsed);
+  if (used == null || !isFinite(used)) return null;
+  const mins = num(w.windowDurationMins ?? w.windowMins ?? w.window_minutes ?? w.limitWindowMinutes);
+  let ra = num(w.resetsAt ?? w.resets_at ?? w.resetAt); if (ra && ra > 1e12) ra = Math.round(ra / 1000);   // seconds (ms tolerated)
+  if (!ra && num(w.resetsInSeconds ?? w.resets_in_seconds)) ra = Math.round(Date.now() / 1000) + num(w.resetsInSeconds ?? w.resets_in_seconds);
+  w = { usedPercent: used, resetsAt: ra };
   const name = mins === 300 ? '5-hour' : mins === 10080 ? 'Weekly' : mins > 0 ? (mins % 1440 === 0 ? mins / 1440 + '-day' : mins % 60 === 0 ? mins / 60 + '-hour' : mins + '-min') : fallback;
   let reset = '';
   if (w.resetsAt) { const m = Math.max(0, Math.round((w.resetsAt * 1000 - Date.now()) / 60000)); reset = m >= 1440 ? `resets in ${Math.floor(m / 1440)} d ${Math.floor((m % 1440) / 60)} h` : `resets in ${Math.floor(m / 60)} h ${m % 60} m`; }
@@ -694,14 +700,37 @@ function limitPlaceholders() {   // the 5-hour + Weekly rows with "—" until re
 }
 limitPlaceholders();
 const barColor = (u) => (u >= 90 ? 'var(--red)' : u >= 70 ? 'var(--amber)' : 'var(--green)');   // MainActivity.java:452-454
+// draws the home card + the account's mini bars from one snapshot (refreshLimits, or a live account/rateLimits/updated)
+function applyLimits(snap) {
+  if (!snap) return;
+  S.limits = { ...(S.limits || {}), snap, at: Date.now() };
+  const rows = [fmtWindow(snap.primary, '5-hour'), fmtWindow(snap.secondary, 'Weekly')].filter(Boolean);
+  if (!rows.length) return;
+  const box = $('#limitsBody'); box.textContent = '';
+  rows.forEach((w) => {
+    const d = document.createElement('div'); d.className = 'lim';
+    d.innerHTML = '<div class="lt"><span></span><span></span></div><div class="lbar"><i></i></div>' + (w.reset ? '<div class="ld"></div>' : '');
+    const s = d.querySelectorAll('.lt span'); s[0].textContent = w.name; s[1].textContent = w.used + '% used';
+    if (w.reset) d.querySelector('.ld').textContent = w.reset;
+    const bar = d.querySelector('i'); bar.style.width = Math.min(100, w.used) + '%'; bar.style.background = barColor(w.used);
+    box.appendChild(d);
+  });
+  renderAccount();
+  $('#limitsUpdated').textContent = 'As of ' + new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+}
+window.pwaCodex.fmtWindow = (w, f) => fmtWindow(w, f);
+window.pwaCodex.applyLimits = (snap) => applyLimits(snap);
+window.pwaCodex.limitsView = () => ({ rows: [...document.querySelectorAll('#limitsBody .lim')].map((d) => d.textContent.replace(/\s+/g, ' ').trim()), card: (() => { const c = document.querySelector('#accts .acard[data-cur="1"]'); return c ? { mt: c.querySelector('.mt').textContent, bars: [...c.querySelectorAll('.mini')].map((m) => m.textContent) } : null; })(), raw: S.limits && S.limits.raw });
 async function refreshLimits() {
   if (S.limitsBusy) return; S.limitsBusy = true;
   $('#limitsRefresh').disabled = true; $('#limitsRefresh').textContent = '…'; $('#limitsUpdated').textContent = 'Checking limits…';
   try {
     const r = await appServer([['acct', 'account/read', {}], ['rl', 'account/rateLimits/read', { excludeResetCreditDetails: true }]]);
-    const snap = r.rl && r.rl.result && r.rl.result.rateLimits;
+    const res = r.rl && r.rl.result;
+    // rateLimits is the snapshot; newer servers may also report rateLimitsByLimitId {codex: snapshot}
+    const snap = (res && (res.rateLimits || (res.rateLimitsByLimitId && (res.rateLimitsByLimitId.codex || Object.values(res.rateLimitsByLimitId)[0])))) || null;
     const acct = r.acct && r.acct.result && r.acct.result.account;
-    S.limits = { snap, acct, at: Date.now() }; S.account = parseAccount(r.acct, r.rl);
+    S.limits = { snap, acct, at: Date.now(), raw: res ? Object.keys(res).join(',') : (r.rl && r.rl.error ? 'error' : 'none') }; S.account = parseAccount(r.acct, r.rl);
     renderAccount();
     const rows = [fmtWindow(snap && snap.primary, '5-hour'), fmtWindow(snap && snap.secondary, 'Weekly')].filter(Boolean);
     const box = $('#limitsBody'); box.textContent = '';
@@ -934,7 +963,7 @@ let saveTimer = 0, saveChain = Promise.resolve();
 async function flushConvs() {
   if (!S.vm || !C.loaded) return;
   const meta = C.list.map((c) => ({ id: c.id, title: c.title, sessionId: c.sessionId || null, state: c.state, closed: !!c.closed,
-    createdAt: c.createdAt, lastAt: c.lastAt, preview: c.preview || '', error: c.error || '', model: c.model || null, effort: c.effort || null, collapsed: !!c.collapsed,
+    createdAt: c.createdAt, lastAt: c.lastAt, preview: c.preview || '', error: c.error || '', model: c.model || null, effort: c.effort || null, collapsed: !!c.collapsed, tokens: c.tokens || 0, ctxWin: c.ctxWin || 0,
     engine: c.engine || null, rollout: c.rollout || null, rollOff: c.rollOff || 0, seenTs: c.seenTs || null }));
   for (const c of C.list) if (c.dirty && c.items) { c.dirty = false; await writeGuest(`${store()}/c/${c.id}.json`, JSON.stringify(c.items.slice(-500))); }
   await writeGuest(store() + '/convs.json', JSON.stringify({ v: 1, convs: meta }));
@@ -1059,8 +1088,15 @@ function renderChatState() {
   const c = C.cur; if (!c) return;
   $('#chatTitle').textContent = c.title;
   $('#engineChip').textContent = ENGINE_TAG[engineOf(c)] + ' ▾'; $('#modelChip').textContent = (c.model || 'model') + ' ▾'; $('#effortChip').textContent = (c.effort || 'effort') + ' ▾';
-  $('#expand').textContent = c.collapsed ? '⊕' : '⊖'; $('#msgs').classList.toggle('expanded', !c.collapsed);   // activity cards shown unless collapsed
-  const s = c.state === 'waiting' ? `◌ waiting — ${RUN.active} running (limit ${turnCap()} for ${(S.vm && S.vm.memoryMiB) || '?'} MiB)` : c.state === 'running' ? '● ' + (c.activity || 'thinking…') : c.state === 'error' ? '✗ ' + (c.error || 'error') : c.state === 'starting' ? '◌ Starting Codex…' : '';
+  // Expanded mode (ChatActivity.toggleExpanded): ⊖ = activity cards shown (default here), ⊕ = chat bubbles only; per chat, saved with it
+  $('#expand').textContent = c.collapsed ? '⊕' : '⊖'; $('#expand').setAttribute('aria-label', c.collapsed ? 'Show details' : 'Hide details');
+  $('#expand').setAttribute('aria-pressed', String(!c.collapsed)); $('#msgs').classList.toggle('expanded', !c.collapsed);
+  let s = c.state === 'waiting' ? `◌ waiting — ${RUN.active} running (limit ${turnCap()} for ${(S.vm && S.vm.memoryMiB) || '?'} MiB)` : c.state === 'running' ? '● ' + (c.activity || 'thinking…') : c.state === 'error' ? '✗ ' + (c.error || 'error') : c.state === 'starting' ? '◌ Starting Codex…' : '';
+  if (c.tokens > 0) {   // ChatActivity.statusText: "N tokens · P% ctx"
+    let t = Number(c.tokens).toLocaleString('en-US') + ' tokens';
+    if (c.ctxWin > 0) t += ' · ' + Math.round((100 * c.tokens) / c.ctxWin) + '% ctx';
+    s = s ? s + '  ·  ' + t : t;
+  }
   $('#statusLine').textContent = s; $('#statusLine').dataset.state = c.state;
   renderGates();
 }
@@ -1214,6 +1250,7 @@ async function runSlash(c, line) {
     }
   }
 }
+window.pwaCodex.chatView = () => ({ expanded: $('#msgs').classList.contains('expanded'), btn: $('#expand').textContent, cards: [...document.querySelectorAll('#msgs .it.harness')].filter((e) => e.offsetParent).length, bubbles: [...document.querySelectorAll('#msgs .it.user, #msgs .it.codex')].filter((e) => e.offsetParent).length, status: $('#statusLine').textContent });
 window.pwaCodex.slash = (id, line) => { const c = C.list.find((x) => x.id === id); return c ? runSlash(c, line) : null; };
 window.pwaCodex.slashList = () => [...document.querySelectorAll('#slash .sl')].map((b) => b.dataset.cmd);
 // One turn = one `codex exec --json` process; a chat with a session id continues it with `codex exec resume <id>`.
@@ -1821,6 +1858,7 @@ function liveItem(c, j, done) {
 }
 function onLiveNote(method, p) {
   L.counts[method] = (L.counts[method] || 0) + 1;
+  if (method === 'account/rateLimits/updated' && p && p.rateLimits) { applyLimits(p.rateLimits); return; }
   const tid = p.threadId || (p.thread && p.thread.id);
   const c = tid && L.threads.get(tid); if (!c) return;
   if (!c.items) { loadItems(c).then(() => onLiveNote(method, p)); return; }
@@ -1841,7 +1879,7 @@ function onLiveNote(method, p) {
     case 'item/reasoning/summaryPartAdded': { const it = findIt(c, p.itemId); if (it && it.t) liveDelta(c, p.itemId, 'harness', '💭 reasoning', '\n\n'); return; }
     case 'item/commandExecution/outputDelta': case 'item/fileChange/outputDelta': liveDelta(c, p.itemId, 'harness', method.includes('command') ? '$ …' : '✎ …', p.delta || ''); return;
     case 'item/plan/delta': liveDelta(c, p.itemId, 'harness', '☰ plan', p.delta || ''); return;
-    case 'thread/tokenUsage/updated': { const u = p.tokenUsage; if (u && u.total) c.tokens = u.total.totalTokens; return; }
+    case 'thread/tokenUsage/updated': { const u = p.tokenUsage; if (u && u.total) c.tokens = u.total.totalTokens; if (u && u.modelContextWindow) c.ctxWin = u.modelContextWindow; if (C.cur === c) renderChatState(); saveConvs(); return; }
     case 'thread/compacted': addItem(c, 'info', 'Conversation compacted.'); return;
     case 'model/rerouted': addItem(c, 'info', 'Model rerouted to ' + (p.toModel || p.model || '?')); return;
     case 'error': {

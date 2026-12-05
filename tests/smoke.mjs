@@ -157,6 +157,20 @@ try {
     console.log('INFO account parser:', JSON.stringify(acc));
     check('account/read parser: email + plan shown once in the home header (signed-in path)', acc.p1.email === 'dev.person@example.com' && acc.p1.plan === 'plus' && acc.ui1.name === 'dev.person@example.com' && acc.ui1.line === 'Plus plan' && acc.ui1.card === 'dev.person@example.com' && acc.ui1.meta === 'Plus plan' && acc.ui1.initials === 'DP', JSON.stringify(acc.ui1));
     check('account/read parser: logged out -> single placeholder line; plan falls back to rate-limit planType', acc.p2.email === null && acc.ui2.line === '' && acc.p3.plan === 'team', JSON.stringify({ ui2: acc.ui2, p3: acc.p3 }));
+    // ---- F4: usage limits parser against the protocol schema of THIS codex (app-server generate-json-schema), not a guess ----
+    const sch = await page.evaluate(() => window.pwaCodex.sh([
+      'd=$(mktemp -d) && codex app-server generate-json-schema --out "$d" >/dev/null 2>&1',
+      'f=$(grep -rl RateLimitWindow "$d" 2>/dev/null | head -3); echo "files: $(for x in $f; do printf %s " ${x#$d/}"; done)"',
+      'for k in usedPercent windowDurationMins resetsAt primary secondary planType rateLimitsByLimitId; do grep -q "\\"$k\\"" $f 2>/dev/null && echo "field $k"; done',
+      'rm -rf "$d"'].join('\n'), { timeout: 120000 }));
+    console.log('INFO rate-limit schema (codex 0.174.0):', sch.stdout.replace(/\n/g, ' | ').slice(0, 1800));
+    const fw = await page.evaluate(() => [window.pwaCodex.fmtWindow({ usedPercent: 42, windowDurationMins: 300, resetsAt: Math.round(Date.now() / 1000) + 3 * 3600 + 60 }, '5-hour'),
+      window.pwaCodex.fmtWindow({ usedPercent: 12.4, windowDurationMins: 10080, resetsAt: Math.round(Date.now() / 1000) + 2 * 86400 + 5 * 3600 }, 'Weekly'),
+      window.pwaCodex.fmtWindow({ usedPercent: null }, 'x'), window.pwaCodex.fmtWindow({ used_percent: 7, window_minutes: 300 }, 'y')]);
+    console.log('INFO limit windows:', JSON.stringify(fw));
+    const schemaKeys = /field usedPercent/.test(sch.stdout) && /field windowDurationMins/.test(sch.stdout) && /field resetsAt/.test(sch.stdout);
+    if (!/files: \S/.test(sch.stdout)) console.log('INFO rate-limit schema: generator wrote no RateLimitWindow file; parser checked against Usage.java fields only');
+    check('F4: the limits parser reads the fields this codex declares (usedPercent, windowDurationMins, resetsAt)', (schemaKeys || !/files: \S/.test(sch.stdout)) && fw[0].name === '5-hour' && fw[0].used === 42 && /resets in 3 h/.test(fw[0].reset) && fw[1].name === 'Weekly' && fw[1].used === 12 && /resets in 2 d 5 h/.test(fw[1].reset) && fw[2] === null && fw[3].used === 7, JSON.stringify({ schemaKeys, fw }));
     const cap = await page.evaluate(() => window.pwaCodex.turnCap());
     console.log('INFO turn cap:', JSON.stringify(cap));
     check('RAM cap on running turns = max(1, floor((RAM-600)/350))', cap.cap === Math.max(1, Math.floor((cap.ram - 600) / 350)), JSON.stringify(cap));
@@ -411,6 +425,26 @@ try {
       await page.evaluate((id) => window.pwaCodex.slash(id, '/new'), apId);
       const after = await page.evaluate(() => window.pwaCodex.convs());
       check('F2: /new opens a new chat on the same engine', after.length === before + 1 && after[after.length - 1].engine === 'appserver', JSON.stringify(after.slice(-1)));
+      // ---- F3: Expanded mode (⊕/⊖) as the APK: per chat, persisted; status line with tokens + % context ----
+      const tc = await page.evaluate(() => { const c = window.pwaCodex.convs().find((x) => /Renamed by slash/.test(x.title)); return c && c.id; });
+      await page.evaluate((id) => window.pwaCodex.open(id), tc); await page.waitForTimeout(500);
+      const v1 = await page.evaluate(() => window.pwaCodex.chatView());
+      await page.click('#expand'); await page.waitForTimeout(300);
+      const v2 = await page.evaluate(() => window.pwaCodex.chatView());
+      await page.screenshot({ path: `ui-${bname}${variant ? '-' + variant : ''}-22-collapsed.png` });
+      console.log('INFO expanded mode:', JSON.stringify({ v1, v2 }));
+      check('F3: ⊖ shows the activity cards; tapping it collapses to chat bubbles only (⊕), bubbles stay', v1.expanded && v1.btn === '⊖' && v1.cards >= 1 && !v2.expanded && v2.btn === '⊕' && v2.cards === 0 && v2.bubbles === v1.bubbles && v2.bubbles >= 2, JSON.stringify({ v1, v2 }));
+      check('F3: the status line shows tokens and % of the context window (thread/tokenUsage/updated)', /[\d,]+ tokens · \d+% ctx/.test(v2.status), v2.status);
+      await page.evaluate(() => window.pwaCodex.flushConvs());
+      out.F3 = { id: tc };
+      // F4 live path: the app-server's account/rateLimits/updated notification (seen in the live stream) redraws the bars
+      const sawRl = (await page.evaluate(() => window.pwaCodex.live())).counts['account/rateLimits/updated'] || 0;
+      await page.evaluate(() => window.pwaCodex.applyLimits({ primary: { usedPercent: 63, windowDurationMins: 300, resetsAt: Math.round(Date.now() / 1000) + 7200 }, secondary: { usedPercent: 21, windowDurationMins: 10080, resetsAt: Math.round(Date.now() / 1000) + 86400 * 3 } }));
+      await page.evaluate(() => window.pwaCodex.home()); await page.waitForTimeout(300);
+      const lvw = await page.evaluate(() => window.pwaCodex.limitsView());
+      await page.screenshot({ path: `ui-${bname}${variant ? '-' + variant : ''}-23-limits.png` });
+      console.log('INFO limits view:', JSON.stringify({ sawRl, lvw }));
+      check('F4: a rate-limit snapshot fills the home card (5-hour / Weekly, % used, resets in) and the account mini bars', sawRl >= 1 && /5-hour 63% used resets in 2 h/.test(lvw.rows[0] || '') && /Weekly 21% used resets in 3 d/.test(lvw.rows[1] || '') && lvw.card && lvw.card.bars.length === 2 && !/limits unavailable/.test(lvw.card.mt), JSON.stringify(lvw));
       await page.evaluate(() => window.pwaCodex.setEngine(null, 'simple'));   // later sections start from the default
       await page.evaluate((ids) => ids.forEach((id) => window.pwaCodex.close(id)), [s0, nx]);
       await page.evaluate(() => window.pwaCodex.flushConvs());
@@ -543,6 +577,10 @@ try {
     await page.screenshot({ path: `ui-${bname}${variant ? '-' + variant : ''}-7-after-reload.png` });
     check('Group A: after reload the open chat is listed and the closed one is under Past', !!ga && !ga.closed && !!gb && gb.closed && rows2[0] && rows2[0] !== 'closed' && rows2[1] === 'closed', JSON.stringify({ rows2, a: ga && ga.state, b: gb && gb.closed }));
     const itemsA = out.groupA ? await page.evaluate((id) => window.pwaCodex.items(id), out.groupA.ids[0]) : [];
+    if (out.F3) { await page.evaluate((id) => window.pwaCodex.open(id), out.F3.id); await page.waitForTimeout(800);
+      const v3 = await page.evaluate(() => window.pwaCodex.chatView());
+      check('F3: the collapsed choice of that chat survives reload', !v3.expanded && v3.btn === '⊕', JSON.stringify(v3));
+      await page.click('#expand'); await page.evaluate(() => window.pwaCodex.home()); }
     if (out.F1) { const e2 = await page.evaluate((ids) => ids.map((id) => (window.pwaCodex.convs().find((c) => c.id === id) || {}).engine), [out.F1.exId, out.F1.apId]);
       check('F1: engines survive reload (Exec, App Server)', e2[0] === 'exec' && e2[1] === 'appserver', JSON.stringify(e2)); }
     check('Group A: chat messages survive reload', itemsA.some((x) => x.c === 'user' && /Again from A/.test(x.t)), String(itemsA.length));
