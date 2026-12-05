@@ -43,7 +43,7 @@ function renderSetup() {
   let text, busy = false;
   if (fail) text = fail[1] + ': ' + st[fail[0]].text;
   else if (run) { busy = true; text = run[0] === 'codex' && /\d+%/.test(st.codex.text || '') ? 'Installing Codex… ' + st.codex.text.match(/\d+%/)[0] : STEP_RUN[run[0]]; }
-  else if (S.stage === 'ready') { const k = A.list.filter((x) => x.signedIn).length; text = k ? k + (k === 1 ? ' account' : ' accounts') : 'Ready'; }
+  else if (S.stage === 'ready') { const k = acctRows().length; text = k ? k + (k === 1 ? ' account' : ' accounts') : 'Ready'; }
   else { busy = true; text = 'Preparing Linux…'; }
   $('#wstatusText').textContent = text; $('#wspin').hidden = !busy;
   const det = STEPS.map(([k, n]) => st[k] && st[k].state !== 'ok' && st[k].text ? n + ': ' + st[k].text : '').filter(Boolean);
@@ -255,7 +255,8 @@ async function scanAccounts(ensure = []) {
   if (/MIGRATED/.test(r.stdout)) S.diag.accountsMigrated = true;
   A.scan = sc; return sc;
 }
-async function ensureUser(n) { const r = await sh(ACCT_SH + '\nmk ' + Number(n), { user: 'root', timeout: 120000 }); if (!/MK_OK/.test(r.stdout)) throw new Error('could not create Linux user codex' + n + ': ' + (r.stdout + r.stderr).trim().slice(-200)); }
+async function ensureUser(n) { const r = await sh(ACCT_SH + '\nmk ' + Number(n), { user: 'root', timeout: 120000 }); if (!/MK_OK/.test(r.stdout)) throw new Error('could not create Linux user codex' + n + ': ' + (r.stdout + r.stderr).trim().slice(-200));
+  A.scan = A.scan || { in: [], out: [] }; if (!A.scan.in.includes(Number(n)) && !A.scan.out.includes(Number(n))) A.scan.out.push(Number(n)); }
 async function setupAccounts() {
   let saved = []; try { saved = JSON.parse(localStorage.getItem('pwa-codex-accounts') || '[]') || []; } catch {}
   const sc = await scanAccounts(saved.map((x) => x.n));
@@ -419,7 +420,19 @@ function parseAccount(acctMsg, rlMsg) {
 }
 const capw = (s) => (s ? s[0].toUpperCase() + s.slice(1) : '');
 const cardTitle = (a, x) => (a && (a.email || a.name)) || (x && x.label) || 'ChatGPT account';
-const cardMeta = (a, x, lim, signedIn = true) => (!signedIn ? 'Signed out · tap to sign in' : a && a.plan ? capw(a.plan) + ' plan' : lim ? 'limits unavailable' : 'Checking…');
+// MainActivity.fillCard: plan; "limits unavailable" only when there is no limit data; else the Linux user name
+const cardMeta = (a, x, inf, signedIn = true) => {
+  if (!signedIn) return 'Signed out · tap to sign in';
+  inf = inf || {}; const snap = inf.snap;
+  const m = [a && a.plan ? capw(a.plan) + ' plan' : '', inf.lim && !(snap && (snap.primary || snap.secondary)) ? 'limits unavailable' : ''].filter(Boolean).join(' · ');
+  return m || (inf.lim || (a && (a.email || a.name)) ? 'codex' + ((x && x.n) || A.cur) : 'Checking…');
+};
+// every account (each codexN home, signed in or not) once any is signed in; none on a fresh install
+function acctRows() {
+  const ns = new Set([...A.list.map((x) => x.n), ...((A.scan && A.scan.in) || []), ...((A.scan && A.scan.out) || []), ...(A.ready ? [A.cur] : [])]);
+  const rows = [...ns].filter((n) => n > 0).sort((p, q) => p - q).map((n) => A.list.find((x) => x.n === n) || { n, label: '', signedIn: false });
+  return rows.some((x) => x.signedIn) ? rows : [];
+}
 function renderAccount() {   // APK home header: one name line (22sp) + one account line (14sp) only when it adds something
   const a = S.account || {};
   const x = A.list.find((y) => y.n === A.cur);
@@ -447,20 +460,23 @@ function miniBars(box, snap) {
 function renderAccounts() {
   const box = $('#accts'); if (!box) return;
   box.textContent = '';
-  for (const x of A.list) {
+  const rows = acctRows();
+  for (const x of rows) {
     const inf = A.info[x.n] || {};
     const c = document.createElement('button'); c.className = 'acard'; c.dataset.n = x.n; c.dataset.cur = x.n === A.cur ? '1' : '';
     c.innerHTML = '<div class="hrow" style="gap:0"><span class="avatar av40"></span><div style="flex:1;min-width:0"><div class="nm"></div><div class="mt"></div></div></div><div class="bars"></div>';
     const title = cardTitle(inf.acct, x);
     acctPic(c.querySelector('.avatar'), x.n, title, 40, (inf.acct && (inf.acct.userId || inf.acct.email)) || title);
     c.querySelector('.nm').textContent = title;
-    c.querySelector('.mt').textContent = cardMeta(inf.acct, x, inf.lim, x.signedIn !== false) + (A.list.length > 1 ? ' · ' + 'codex' + x.n : '');
+    const mt = cardMeta(inf.acct, x, inf, x.signedIn !== false);
+    c.querySelector('.mt').textContent = mt + (rows.length > 1 && x.signedIn && mt !== 'codex' + x.n ? ' · codex' + x.n : '') + (x.n === A.cur ? ' · active' : '');
     miniBars(c.querySelector('.bars'), inf.snap);
     c.onclick = () => openAccount(x.n);
     box.appendChild(c);
   }
   const nIn = A.list.filter((x) => x.signedIn).length;
   $('#subtitle').textContent = nIn ? 'Your accounts' : 'Codex, running on your phone.';
+  renderSetup();
 }
 const PICS = new Map();   // n -> object URL of ~codexN/.pwa/avatar.jpg (read as that user)
 function acctPic(el, n, title, px, key) {
@@ -856,11 +872,50 @@ function ago(t) {   // DateUtils.getRelativeTimeSpanString(…, MINUTE_IN_MILLIS
 }
 const GLYPH = { running: '●', error: '✗', starting: '◌', waiting: '◌', closed: '○' };   // Ui.glyph (Ui.java:69-78); idle/done → ✓
 const ENGINE = qs.get('engine') === 'exec' ? 'exec' : 'tui';   // tmux TUI by default (Android Simple); exec as an escape hatch
-function useTui(c) { return (c.engine || ENGINE) === 'tui' && S.steps.tmux && S.steps.tmux.state === 'ok'; }
+// Engine per conversation, as Android (CodexService.ENGINES, Prefs.engine): Simple = bare codex TUI in tmux (default; the chat
+// streams it live through the app-server when available), Full = the complete codex package (not shipped in the browser build),
+// Exec = one `codex exec --json` per turn, App Server = chat-only on the app-server (no tmux window). Fixed once a chat has started;
+// new chats use the engine picked last; old chats keep theirs.
+const ENGINES = ['simple', 'full', 'exec', 'appserver'];
+const ENGINE_TAG = { simple: 'Simple', full: 'Full', exec: 'Exec', appserver: 'App Server' };
+const engineOf = (c) => (c && ({ tui: 'simple' }[c.engine] || (ENGINES.includes(c.engine) ? c.engine : null))) || 'simple';
+const isTui = (c) => engineOf(c) === 'simple' || engineOf(c) === 'full';
+function defaultEngine() {
+  const p = qs.get('engine'); if (ENGINES.includes(p) && p !== 'full') return p;
+  try { const v = localStorage.getItem('pwa-codex-engine'); if (ENGINES.includes(v) && v !== 'full') return v; } catch {}
+  return 'simple';
+}
+function engineStatus(e) {
+  if (e === 'full') return 'not in the browser build (the full package is ~190 MB)';
+  if (e === 'simple') return S.steps.tmux && S.steps.tmux.state === 'ok' ? '✓ ready' : '⏳ ' + ((S.steps.tmux && S.steps.tmux.text) || 'preparing tmux');
+  if (e === 'appserver') return L.ok ? '✓ ready' : S.liveOff ? 'live stream is off' : 'starts with the first message';
+  return '✓ ready';
+}
+function chatStarted(c) { return !!(c && (c.sessionId || (c.items && c.items.some((x) => x.c === 'user')))); }
+function setEngine(c, e) {
+  if (!ENGINES.includes(e)) return false;
+  if (e === 'full') { if (c) addItem(c, 'info', 'Full needs the complete Codex package, which the browser build does not ship. Simple runs the same Codex.'); return false; }
+  try { localStorage.setItem('pwa-codex-engine', e); } catch {}
+  if (c && !chatStarted(c)) { c.engine = e; c.dirty = true; saveConvs(); if (C.cur === c) renderChatState(); renderHome(); return true; }
+  if (c && engineOf(c) !== e) addItem(c, 'info', `New chats will use ${ENGINE_TAG[e]}. This chat stays on ${ENGINE_TAG[engineOf(c)]}.`);
+  return false;
+}
+function pickEngine() {
+  const c = C.cur, curE = c ? engineOf(c) : defaultEngine();
+  sheet(c && chatStarted(c) ? 'Engine for new chats' : 'Engine', ENGINES.map((e) => ENGINE_TAG[e] + '  ·  ' + engineStatus(e)), (i) => setEngine(c, ENGINES[i]), ENGINES.indexOf(curE));
+}
+function useTui(c) { return engineOf(c) === 'simple' && S.steps.tmux && S.steps.tmux.state === 'ok'; }
+async function dispatch(c, text) {
+  const e = engineOf(c);
+  if (e === 'exec') return runTurn(c, text);
+  if (e === 'appserver') return sendTui(c, text);   // live only (no tmux window)
+  if (e === 'full') { addItem(c, 'error', 'Full is not available in the browser build. Start a new chat on Simple.'); return; }
+  return useTui(c) ? sendTui(c, text) : runTurn(c, text);   // Simple while tmux is still preparing: one exec turn
+}
 function newConvObj(o = {}) {
   const now = Date.now();
   return { id: now.toString(36) + Math.random().toString(36).slice(2, 6), title: o.title || 'New chat', sessionId: o.sessionId || null,
-    state: 'idle', closed: false, createdAt: now, lastAt: now, preview: '', error: '', model: null, effort: null, items: [], dirty: true };
+    state: 'idle', closed: false, createdAt: now, lastAt: now, preview: '', error: '', model: null, effort: null, engine: o.engine || defaultEngine(), items: [], dirty: true };
 }
 async function writeGuest(path, text) {
   const p = await aspawn('sh', ['-c', 'mkdir -p "${1%/*}" && cat > "$1.tmp" && mv "$1.tmp" "$1"', 'sh', path], { pty: false });
@@ -885,10 +940,10 @@ function saveConvs(delay = 300) {
 async function loadConvs() {
   const r = await sh(`cat ${store()}/convs.json 2>/dev/null`).catch(() => ({ stdout: '' }));
   let j = null; try { j = JSON.parse(r.stdout); } catch {}
-  C.list = ((j && j.convs) || []).filter((c) => c && /^[a-z0-9]{4,40}$/.test(c.id)).map((c) => ({ ...c, items: null, dirty: false }));
+  C.list = ((j && j.convs) || []).filter((c) => c && /^[a-z0-9]{4,40}$/.test(c.id)).map((c) => ({ ...c, engine: engineOf(c), items: null, dirty: false }));
   let changed = false;
   for (const c of C.list) if (c.state === 'waiting') { c.state = 'idle'; changed = true; }
-  for (const c of C.list) if (c.state === 'running') { c.state = c.engine === 'tui' ? 'idle' : 'error'; c.error = c.engine === 'tui' ? '' : 'Stopped: the app was closed or reloaded'; changed = true; }
+  for (const c of C.list) if (c.state === 'running') { c.state = isTui(c) ? 'idle' : 'error'; c.error = isTui(c) ? '' : 'Stopped: the app was closed or reloaded'; changed = true; }
   const old = localStorage.getItem('pwa-codex-thread');   // the single chat of earlier builds becomes a conversation
   if (old && /^[0-9a-f-]{8,64}$/i.test(old) && !C.list.some((c) => c.sessionId === old)) { C.list.push(newConvObj({ title: 'Earlier chat', sessionId: old })); C.list[C.list.length - 1].items = null; changed = true; }
   C.loaded = true; S.diag.convs = C.list.length;
@@ -918,7 +973,7 @@ function convRow(c, past) {
   r.querySelector('.ct').textContent = c.title;
   const word = past ? 'closed' : st === 'waiting' ? `waiting — ${RUN.active} running` : st;
   const tail = st === 'error' && c.error ? c.error : c.preview;
-  r.querySelector('.cd').textContent = [word, ago(c.lastAt)].filter(Boolean).join(' · ') + (tail ? ' · ' + tail : '');
+  r.querySelector('.cd').textContent = [ENGINE_TAG[engineOf(c)], word, ago(c.lastAt)].filter(Boolean).join(' · ') + (tail ? ' · ' + tail : '');
   r.querySelector('.cd').title = new Date(c.lastAt).toLocaleString();
   if (past) {
     const a = document.createElement('button'); a.className = 'act'; a.textContent = 'Resume';
@@ -996,7 +1051,7 @@ function addItem(c, cls, text, head, iid) {
 function renderChatState() {
   const c = C.cur; if (!c) return;
   $('#chatTitle').textContent = c.title;
-  $('#modelChip').textContent = (c.model || 'model') + ' ▾'; $('#effortChip').textContent = (c.effort || 'effort') + ' ▾';
+  $('#engineChip').textContent = ENGINE_TAG[engineOf(c)] + ' ▾'; $('#modelChip').textContent = (c.model || 'model') + ' ▾'; $('#effortChip').textContent = (c.effort || 'effort') + ' ▾';
   $('#expand').textContent = c.collapsed ? '⊕' : '⊖'; $('#msgs').classList.toggle('expanded', !c.collapsed);   // activity cards shown unless collapsed
   const s = c.state === 'waiting' ? `◌ waiting — ${RUN.active} running (limit ${turnCap()} for ${(S.vm && S.vm.memoryMiB) || '?'} MiB)` : c.state === 'running' ? '● ' + (c.activity || 'thinking…') : c.state === 'error' ? '✗ ' + (c.error || 'error') : c.state === 'starting' ? '◌ Starting Codex…' : '';
   $('#statusLine').textContent = s; $('#statusLine').dataset.state = c.state;
@@ -1045,7 +1100,7 @@ function stopTurn(c) {
 function closeConv(c) {   // Close stops its Codex process; the chat moves to Past, ready to resume
   c.closed = true;
   dropWaiter(c); if (c.state === 'waiting') c.state = 'idle';
-  if (c.engine === 'tui') closeTui(c);
+  if (isTui(c)) closeTui(c);
   if (!stopTurn(c) && c.state === 'running') c.state = 'idle';
   if (c.slot && c.state !== 'running') releaseTurn(c);
   if (c.live && L.rpc && c.sessionId) { L.rpc.call('thread/unsubscribe', { threadId: c.sessionId }).catch(() => {}); L.threads.delete(c.sessionId); c.live = false; }
@@ -1059,7 +1114,7 @@ async function send() {
   if (!text) { if (c.state === 'running') { if (C.procs.has(c.id)) stopTurn(c); else stopTui(c); } return; }   // empty + running: Send is Stop (ChatActivity.onSend)
   if (c.state === 'running' || !S.signedIn) return;
   $('#input').value = ''; autoGrow();
-  if (useTui(c)) await sendTui(c, text); else await runTurn(c, text);
+  await dispatch(c, text);
 }
 // One turn = one `codex exec --json` process; a chat with a session id continues it with `codex exec resume <id>`.
 async function runTurn(c, text) {
@@ -1147,7 +1202,7 @@ async function pickEffort() {
   sheet('Reasoning effort (next turn)', ef, (i) => { c.effort = ef[i]; saveConvs(); renderChatState(); }, ef.indexOf(c.effort));
 }
 function autoGrow() { const t = $('#input'); t.style.height = 'auto'; t.style.height = Math.min(t.scrollHeight, 140) + 'px'; }
-window.pwaCodex.convs = () => C.list.map((c) => ({ id: c.id, title: c.title, state: c.state, closed: !!c.closed, sessionId: c.sessionId,
+window.pwaCodex.convs = () => C.list.map((c) => ({ id: c.id, engine: engineOf(c), title: c.title, state: c.state, closed: !!c.closed, sessionId: c.sessionId,
   lastAt: c.lastAt, error: c.error, running: C.procs.has(c.id), pid: c.pid || null, items: c.items ? c.items.length : null }));
 window.pwaCodex.newChat = () => newChat();
 window.pwaCodex.open = (id) => { const c = C.list.find((x) => x.id === id); return c ? openConv(c) : null; };
@@ -1158,7 +1213,7 @@ window.pwaCodex.show = (n) => show(n);
 window.pwaCodex.setTestEnv = (env) => { S.testEnv = env; };
 window.pwaCodex.parseAccount = (a, r) => parseAccount(a, r);
 window.pwaCodex.accountForTest = (ac) => { const keep = S.account, ki = A.info[A.cur]; S.noLabel = true; S.account = ac; renderAccount(); S.noLabel = false;
-  const out = { name: $('#homeName').textContent, line: $('#homeAccount').hidden ? '' : $('#homeAccount').textContent, card: cardTitle(ac), meta: cardMeta(ac, null, S.limits), initials: $('#homePic').textContent };
+  const out = { name: $('#homeName').textContent, line: $('#homeAccount').hidden ? '' : $('#homeAccount').textContent, card: cardTitle(ac), meta: cardMeta(ac, null, S.limits ? { lim: true, snap: S.limits.snap } : {}), initials: $('#homePic').textContent };
   S.account = keep; if (ki) A.info[A.cur] = ki; else delete A.info[A.cur]; renderAccount(); return out; };
 window.pwaCodex.accounts = () => ({ cur: A.cur, ready: A.ready, list: A.list.map((x) => ({ ...x, user: 'codex' + x.n, uid: 10000 + x.n })), scan: A.scan, home: acct() && acct().home });
 window.pwaCodex.acctHome = () => (acct() ? acct().home : '/home/user');
@@ -1277,7 +1332,7 @@ async function launchTui(c) {
     const r = await sh(tmux(`list-windows -t ${TSESS} -F '#{window_name}'`) + ` | grep -qx c${c.id} && ` +
       tmux(`respawn-window -k ${env} -t ${win(c)} ${cmd}`) + ' || ' + tmux(`new-window -d ${env} -t ${TSESS}: -n c${c.id} -c ${W()} ${cmd}`) + '; echo rc=$?');
     if (!/rc=0/.test(r.stdout)) throw new Error("Couldn't start Codex: " + (r.stdout + r.stderr).trim());
-    c.engine = 'tui'; saveConvs();
+    if (!c.engine) c.engine = 'simple'; saveConvs();
   })().finally(() => { t.starting = null; });
   return t.starting;
 }
@@ -1300,14 +1355,15 @@ async function sendTui(c, text) {
         c.activity = 'thinking…'; renderChatState();
         await liveSend(c, text);
         // the Terminal's TUI joins the same thread as a --remote client (after the turn started, so the thread exists on disk)
-        if (L.caps.remote && (!t.remote || !(await tuiAlive(c)))) launchTui(c).then(startTuiPoll).catch((e) => { S.diag.liveTuiError = String(e && e.message || e); });
+        if (c.engine !== 'appserver' && L.caps.remote && (!t.remote || !(await tuiAlive(c)))) launchTui(c).then(startTuiPoll).catch((e) => { S.diag.liveTuiError = String(e && e.message || e); });
         return;
       }
     } catch (e) {
       S.diag.liveSendError = String(e && e.message || e);
-      if (liveOn(c)) { c.error = oneLine(String(e.message || e), 120); addItem(c, 'error', String(e.message || e)); setState(c, 'error'); return; }
+      if (liveOn(c) || c.engine === 'appserver') { c.error = oneLine(String(e.message || e), 120); addItem(c, 'error', String(e.message || e)); setState(c, 'error'); return; }
     }
   }
+  if (c.engine === 'appserver') { const m = 'App Server engine: the live app-server is not available' + (L.error ? ' (' + oneLine(L.error, 100) + ')' : S.liveOff ? ' (live stream is off)' : ''); c.error = oneLine(m, 120); addItem(c, 'error', m); setState(c, 'error'); return; }
   try {
     const alive = await tuiAlive(c);
     if (!alive) { t.pending.push(text); await launchTui(c); }
@@ -1384,7 +1440,7 @@ async function pollTui() {
   } catch (e) { S.diag.tuiPollError = String(e && e.message || e); }
   finally {
     tuiBusy = false;
-    const active = C.list.some((c) => c.engine === 'tui' && !c.closed && (c.state === 'running' || !tstate(c).ready)) || S.screen === 'chat' || S.screen === 'term';
+    const active = C.list.some((c) => isTui(c) && !c.closed && (c.state === 'running' || !tstate(c).ready)) || S.screen === 'chat' || S.screen === 'term';
     tuiTimer = setTimeout(pollTui, active ? 800 : 4000);
   }
 }
@@ -1577,7 +1633,7 @@ async function liveBind(c) {
     await loadItems(c);
     if (!c.items.length && r.thread && r.thread.turns) for (const turn of r.thread.turns) for (const it of turn.items || []) liveItem(c, it, true);
   }
-  L.threads.set(c.sessionId, c); c.live = true; c.engine = 'tui'; saveConvs();
+  L.threads.set(c.sessionId, c); c.live = true; if (!c.engine) c.engine = 'simple'; saveConvs();
   return true;
 }
 async function liveSend(c, text) {
@@ -1717,9 +1773,9 @@ async function xtermReady() {
 }
 function termTargets() {
   const t = [];
-  if (C.cur) t.push({ id: 'c' + C.cur.id, label: 'This chat: ' + oneLine(C.cur.title, 30), conv: C.cur });
+  if (C.cur && isTui(C.cur)) t.push({ id: 'c' + C.cur.id, label: 'This chat: ' + oneLine(C.cur.title, 30), conv: C.cur });
   t.push({ id: 'main', label: 'Main terminal (shell)' });
-  for (const c of C.list) if (!c.closed && c !== C.cur && c.engine === 'tui') t.push({ id: 'c' + c.id, label: oneLine(c.title, 34), conv: c });
+  for (const c of C.list) if (!c.closed && c !== C.cur && isTui(c)) t.push({ id: 'c' + c.id, label: oneLine(c.title, 34), conv: c });
   return t;
 }
 async function openTerminal(target) {
@@ -1729,7 +1785,7 @@ async function openTerminal(target) {
   try {
     await xtermReady();
     if (!(await ensureTmux())) { $('#termTitle').textContent = 'tmux: ' + TM.error; return; }
-    target = target || (C.cur && S.prevScreen === 'chat' ? 'c' + C.cur.id : 'main');
+    target = target || (C.cur && isTui(C.cur) && S.prevScreen === 'chat' ? 'c' + C.cur.id : 'main');
     const conv = /^c/.test(target) ? C.list.find((x) => 'c' + x.id === target) : null;
     if (conv && (!(await tuiAlive(conv)) || (conv.live && !tstate(conv).remote))) { await launchTui(conv); startTuiPoll(); }
     if (!TT.term) {
@@ -1770,7 +1826,7 @@ $('#kCtrl').addEventListener('pointerdown', (e) => { e.preventDefault(); TT.ctrl
 $('#kPaste').addEventListener('pointerdown', async (e) => { e.preventDefault(); try { termWrite(await navigator.clipboard.readText()); } catch {} });
 $('#termBack').onclick = closeTerminal;
 $('#termPick').onclick = pickTerminal;
-$('#termBtn').onclick = () => openTerminal(C.cur ? 'c' + C.cur.id : 'main');
+$('#termBtn').onclick = () => openTerminal(C.cur && isTui(C.cur) ? 'c' + C.cur.id : 'main');
 window.pwaCodex.openTerminal = (t) => openTerminal(t);
 window.pwaCodex.termText = () => { if (!TT.term) return ''; const b = TT.term.buffer.active; const out = []; for (let i = 0; i < b.length; i++) out.push(b.getLine(i).translateToString(true)); return out.join('\n'); };
 window.pwaCodex.termTarget = () => TT.target;
@@ -1807,6 +1863,10 @@ $('#newChat').onclick = () => newChat();
 $('#homeBack').onclick = () => show('welcome');
 $('#chatBack').onclick = () => { C.cur = null; show('home'); };
 $('#modelChip').onclick = () => pickModel();
+$('#engineChip').onclick = () => pickEngine();
+window.pwaCodex.setEngine = (id, e) => setEngine(id ? C.list.find((x) => x.id === id) : null, e);
+window.pwaCodex.engines = () => ENGINES.map((e) => ({ e, tag: ENGINE_TAG[e], status: engineStatus(e) }));
+window.pwaCodex.sendMsg = (id, text) => { const c = C.list.find((x) => x.id === id); return c ? dispatch(c, text) : null; };
 $('#effortChip').onclick = () => pickEffort();
 $('#expand').onclick = () => { const c = C.cur; if (!c) return; c.collapsed = !c.collapsed; saveConvs(); renderChatState(); };
 $('#gear').onclick = () => sheet('Settings', ['Profile picture', 'Run diagnostics', 'Share diagnostics', 'Sign out'], (i) => [pickPicture, toggleDiag, shareDiag, signOut][i]());

@@ -343,6 +343,50 @@ try {
       out.groupC = { live: lv, sub, mock: MOCK.log.length };
       await page.evaluate((id) => window.pwaCodex.close(id), cid);
     } catch (e) { check('Group C: live streaming section ran', false, String(e && e.stack || e).slice(0, 400)); }
+    // ---- F1: engine per conversation (Simple default · Exec · App Server; Full is not in the browser build) ----
+    try {
+      const turnsF = async () => (await page.evaluate(() => window.pwaCodex.live())).counts['turn/completed'] || 0;
+      const waitF = async (n0, ms = 120000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if ((await turnsF()) > n0) return true; await page.waitForTimeout(800); } return false; };
+      const wins = async () => (await page.evaluate(() => window.pwaCodex.tmux("list-windows -t mc -F '#{window_name}'"))).stdout.split('\n').map((x) => x.trim());
+      const cv = (id) => page.evaluate((i) => window.pwaCodex.convs().find((c) => c.id === i), id);
+      const s0 = await page.evaluate(() => window.pwaCodex.newChat());
+      const engs = await page.evaluate(() => window.pwaCodex.engines());
+      console.log('INFO engines:', JSON.stringify(engs));
+      check('F1: new chats default to Simple; the picker lists Simple, Full, Exec, App Server with a status each', (await cv(s0)).engine === 'simple' && engs.map((x) => x.e).join() === 'simple,full,exec,appserver' && engs.every((x) => x.status) && /browser build/.test(engs[1].status), JSON.stringify(engs.map((x) => x.tag + ': ' + x.status)));
+      const exId = await page.evaluate(() => { const id = window.pwaCodex.newChat(); window.pwaCodex.setEngine(id, 'exec'); return id; });
+      const nx = await page.evaluate(() => window.pwaCodex.newChat());
+      check('F1: picking Exec sets that (empty) chat; new chats then default to Exec; older chats keep theirs', (await cv(exId)).engine === 'exec' && (await cv(nx)).engine === 'exec' && (await cv(s0)).engine === 'simple', JSON.stringify([(await cv(s0)).engine, (await cv(exId)).engine, (await cv(nx)).engine]));
+      const fullRefused = await page.evaluate((id) => window.pwaCodex.setEngine(id, 'full'), nx);
+      check('F1: Full is refused with a reason (not shipped in the browser build)', fullRefused === false && (await cv(nx)).engine === 'exec', String(fullRefused));
+      await page.evaluate((id) => window.pwaCodex.sendMsg(id, 'Say hello'), exId);
+      const itX = await page.evaluate((id) => window.pwaCodex.items(id), exId);
+      const w1 = await wins();
+      console.log('INFO exec chat:', JSON.stringify({ items: itX.slice(-2), wins: w1 }));
+      check('F1: an Exec chat runs `codex exec --json` per turn (no tmux window) and shows the reply', itX.some((x) => x.c === 'codex' && x.t === 'Hello from the mock') && !w1.includes('c' + exId), JSON.stringify(itX.slice(-2)));
+      const apId = await page.evaluate(() => { const id = window.pwaCodex.newChat(); window.pwaCodex.setEngine(id, 'appserver'); return id; });
+      let n0 = await turnsF();
+      await page.evaluate((id) => window.pwaCodex.sendMsg(id, 'think about it'), apId);
+      const tA = await waitF(n0);
+      const itA = await page.evaluate((id) => window.pwaCodex.items(id), apId);
+      const lvA = await page.evaluate((id) => window.pwaCodex.live(id), apId);
+      const w2 = await wins();
+      console.log('INFO app-server chat:', JSON.stringify({ tA, items: itA.slice(-3), live: lvA.conv, wins: w2 }));
+      check('F1: an App Server chat streams from the app-server (deltas) with no tmux window', tA && lvA.conv.on && lvA.conv.deltas >= 2 && itA.some((x) => x.c === 'codex' && x.t === 'Thought it through') && !w2.includes('c' + apId), JSON.stringify({ deltas: lvA.conv.deltas, wins: w2 }));
+      const fixed = await page.evaluate((id) => { window.pwaCodex.setEngine(id, 'simple'); return window.pwaCodex.convs().find((c) => c.id === id).engine; }, apId);
+      check('F1: a started chat keeps its engine (picking only changes the default for new chats)', fixed === 'appserver', fixed);
+      await page.evaluate((id) => window.pwaCodex.open(id), apId); await page.waitForTimeout(500);
+      const chip = await page.textContent('#engineChip');
+      await page.screenshot({ path: `ui-${bname}${variant ? '-' + variant : ''}-19-engine-chip.png` });
+      await page.click('#engineChip'); await page.waitForTimeout(400);
+      const sheetTxt = await page.evaluate(() => [...document.querySelectorAll('#sheetItems .opt')].map((b) => b.textContent));
+      await page.screenshot({ path: `ui-${bname}${variant ? '-' + variant : ''}-20-engine-picker.png` });
+      await page.click('#sheetCancel');
+      check('F1: chat header shows the engine chip; tapping it opens the picker', /^App Server/.test(chip) && sheetTxt.length === 4, JSON.stringify({ chip, sheetTxt }));
+      await page.evaluate(() => window.pwaCodex.setEngine(null, 'simple'));   // later sections start from the default
+      await page.evaluate((ids) => ids.forEach((id) => window.pwaCodex.close(id)), [s0, nx]);
+      await page.evaluate(() => window.pwaCodex.flushConvs());
+      out.F1 = { exId, apId };
+    } catch (e) { check('F1: engine section ran', false, String(e && e.stack || e).slice(0, 400)); }
     await page.evaluate(() => window.pwaCodex.setLive(false)).catch(() => {});
     await page.evaluate(() => window.pwaCodex.setTestEnv(null));
 
@@ -378,10 +422,13 @@ try {
       check('Group D: B is listed as a signed-in account', D2.list.some((x) => x.n === 2 && x.signedIn), JSON.stringify(D2.list));
       await page.evaluate(() => window.pwaCodex.setAccountInfo(2, { snap: { primary: { usedPercent: 42, windowDurationMins: 300 }, secondary: { usedPercent: 12, windowDurationMins: 10080 } }, lim: true }));   // CI demo bars
       await page.evaluate(() => window.pwaCodex.show('welcome')); await page.waitForTimeout(500);
-      const ui = await page.evaluate(() => ({ cards: [...document.querySelectorAll('#accts .acard')].map((c) => ({ n: c.dataset.n, nm: c.querySelector('.nm').textContent, mt: c.querySelector('.mt').textContent, bars: c.querySelectorAll('.mini').length, pic: c.querySelector('.avatar').textContent })), add: document.querySelector('#signin').textContent, sub: document.querySelector('#subtitle').textContent }));
+      const ui = await page.evaluate(() => ({ cards: [...document.querySelectorAll('#accts .acard')].map((c) => ({ n: c.dataset.n, cur: c.dataset.cur, nm: c.querySelector('.nm').textContent, mt: c.querySelector('.mt').textContent, bars: c.querySelectorAll('.mini').length, pic: c.querySelector('.avatar').textContent })), add: document.querySelector('#signin').textContent, sub: document.querySelector('#subtitle').textContent, count: document.querySelector('#wstatusText').textContent }));
       console.log('INFO accounts screen:', JSON.stringify(ui));
       await page.screenshot({ path: `ui-${bname}${variant ? '-' + variant : ''}-15-accounts.png` });
-      check('Group D: welcome lists the accounts as cards (avatar, name, 5h/Week mini bars) + "+ Add account"', ui.cards.length >= 1 && ui.cards.some((c) => c.n === '2' && c.pic && c.bars === 2) && ui.add === '+ Add account' && ui.sub === 'Your accounts', JSON.stringify(ui));
+      const c2 = ui.cards.find((c) => c.n === '2') || {};
+      check('Group D: welcome lists the accounts as cards (avatar, name, 5h/Week mini bars) + "+ Add account"', c2.pic && c2.bars === 2 && ui.add === '+ Add account' && ui.sub === 'Your accounts', JSON.stringify(ui));
+      check('Group D: 2 accounts created -> 2 cards, the active one highlighted, count "2 accounts"', ui.cards.length === 2 && ui.cards.map((c) => c.n).sort().join() === '1,2' && ui.cards.filter((c) => c.cur === '1').map((c) => c.n).join() === '2' && ui.count === '2 accounts', JSON.stringify({ cards: ui.cards.map((c) => [c.n, c.cur, c.mt]), count: ui.count }));
+      check('Group D: a card with limit bars never says "limits unavailable" (plan, else the Linux user, as the APK)', !/limits unavailable/.test(c2.mt || 'x') && /codex2/.test(c2.mt || ''), c2.mt);
       const back = await page.evaluate(() => window.pwaCodex.switchAccount(1, true));
       await page.evaluate(() => window.pwaCodex.ensureTmux());
       const D3 = await page.evaluate(() => window.pwaCodex.accounts());
@@ -462,6 +509,8 @@ try {
     await page.screenshot({ path: `ui-${bname}${variant ? '-' + variant : ''}-7-after-reload.png` });
     check('Group A: after reload the open chat is listed and the closed one is under Past', !!ga && !ga.closed && !!gb && gb.closed && rows2[0] && rows2[0] !== 'closed' && rows2[1] === 'closed', JSON.stringify({ rows2, a: ga && ga.state, b: gb && gb.closed }));
     const itemsA = out.groupA ? await page.evaluate((id) => window.pwaCodex.items(id), out.groupA.ids[0]) : [];
+    if (out.F1) { const e2 = await page.evaluate((ids) => ids.map((id) => (window.pwaCodex.convs().find((c) => c.id === id) || {}).engine), [out.F1.exId, out.F1.apId]);
+      check('F1: engines survive reload (Exec, App Server)', e2[0] === 'exec' && e2[1] === 'appserver', JSON.stringify(e2)); }
     check('Group A: chat messages survive reload', itemsA.some((x) => x.c === 'user' && /Again from A/.test(x.t)), String(itemsA.length));
     await page.screenshot({ path: `repeat-${bname}.png` });
   }
