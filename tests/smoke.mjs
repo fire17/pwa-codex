@@ -3,6 +3,7 @@
 // then a reload that should come from caches (no codex download). Exits non-zero on failure.
 import { chromium, webkit } from 'playwright';
 import fs from 'node:fs';
+import { startMock, mockConfig } from './mock.mjs';
 
 const bname = process.argv[2];
 const variant = process.argv[3] || '';
@@ -11,6 +12,7 @@ const URL0 = `http://127.0.0.1:8080/?relay=${encodeURIComponent(RELAY)}${variant
 const bytes = async () => (await (await fetch('http://127.0.0.1:8080/__bytes')).json());
 const reset = () => fetch('http://127.0.0.1:8080/__reset');
 const out = { browser: bname };
+const MOCK = startMock(18765 + (bname === 'webkit' ? 0 : 1) + (variant ? 2 : 0));   // mock Responses API on the runner's LAN address (reached through the Wisp relay)
 const fails = [];
 const check = (name, ok, info) => { console.log(`${ok ? 'PASS' : 'FAIL'} ${name}${info ? ' ' + info : ''}`); if (!ok) fails.push(name); };
 
@@ -190,6 +192,7 @@ try {
     out.groupA = { ids, pids, states: after.map((c) => c && c.state) };
 
     // ---- Group B: tmux from the mirrored apks, Codex TUI in a tmux window, Terminal (xterm) + picker ----
+    await page.evaluate(() => window.pwaCodex.setLive(false));   // Group B covers the rollout fallback path; Group C the live one
     const tb = await page.evaluate(() => window.pwaCodex.ensureTmux());
     const tv = await page.evaluate(() => window.pwaCodex.sh('tmux -V; apk info -e tmux libevent libncursesw 2>&1 | tr "\\n" " "'));
     const servedApks = Object.keys((await bytes()).files || {}).filter((f) => /^apk\//.test(f));
@@ -237,6 +240,94 @@ try {
     console.log('INFO tui after send:', JSON.stringify({ rollout: tui && tui.rollout, state: tui && tui.state, pane: tui && tui.pane.slice(-400) }));
     check('Group B: chat runs through the tmux window and reads its rollout-*.jsonl', !!(tui && tui.rollout && /rollout-.*\.jsonl$/.test(tui.rollout)), tui && tui.rollout);
     await page.screenshot({ path: `ui-${bname}${variant ? '-' + variant : ''}-11-chat-tmux.png` });
+    await page.evaluate((id) => window.pwaCodex.close(id), tid);
+
+    // ---- Group C: live streaming from codex app-server (shared with the tmux TUI). Mock Responses API + dummy key; no real login. ----
+    try {
+      const cfg = mockConfig(MOCK.url);
+      await page.evaluate((cfg) => window.pwaCodex.sh(`rm -rf /tmp/chC; mkdir -p /tmp/chC && cat > /tmp/chC/config.toml <<'EOF_CFG'\n${cfg}\nEOF_CFG\nprintf %s dummy-not-a-real-key-0000 | CODEX_HOME=/tmp/chC codex login --with-api-key >/dev/null 2>&1; ls /tmp/chC`), cfg);
+      await page.evaluate(() => window.pwaCodex.setTestEnv({ CODEX_HOME: '/tmp/chC', OPENAI_API_KEY: 'dummy-not-a-real-key-0000' }));
+      const caps = await page.evaluate(() => window.pwaCodex.liveCaps());
+      console.log('INFO live caps:', JSON.stringify({ ...caps, help: undefined }));
+      console.log('INFO codex app-server/remote help:', caps.help.replace(/\s*\n\s*/g, ' | ').slice(0, 1800));
+      const on = await page.evaluate(() => window.pwaCodex.setLive(true));
+      let lv = await page.evaluate(() => window.pwaCodex.live());
+      console.log('INFO live server:', JSON.stringify(lv));
+      check('Group C: codex app-server --listen runs in the guest and the chat connects to it (WebSocket upgrade + initialize)', on === true && lv.ok, `${lv.transport} ${lv.remoteUrl} ${lv.sock || ''} ${lv.error || ''}`);
+      const turns = async () => (await page.evaluate(() => window.pwaCodex.live())).counts['turn/completed'] || 0;
+      const waitTurn = async (n0, ms = 120000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if ((await turns()) > n0) return true; await page.waitForTimeout(800); } return false; };
+      const cid = await page.evaluate(() => window.pwaCodex.newChat());
+      let n0 = await turns();
+      await page.evaluate((id) => window.pwaCodex.sendTui(id, 'Say hello'), cid);
+      const t1 = await waitTurn(n0);
+      let st = await page.evaluate((id) => window.pwaCodex.live(id), cid);
+      let itC = await page.evaluate((id) => window.pwaCodex.items(id), cid);
+      console.log('INFO live turn 1:', JSON.stringify({ t1, conv: st.conv, items: itC, mock: MOCK.log.slice(-3) }));
+      const tr = st.conv ? st.conv.trace : [];
+      check('Group C: the chat streams the reply as agentMessage deltas (3 deltas, text grows) and ends with the full message', t1 && st.conv.on && st.conv.methods.includes('item/agentMessage/delta') && st.conv.deltas >= 3 && tr.length >= 3 && tr.every((v, i) => !i || v > tr[i - 1]) && itC.some((x) => x.c === 'codex' && x.t === 'Hello from the mock'), JSON.stringify({ deltas: st.conv && st.conv.deltas, trace: tr }));
+      check('Group C: one user bubble per message (the live echo is not duplicated)', itC.filter((x) => x.c === 'user').length === 1, String(itC.filter((x) => x.c === 'user').length));
+      await page.screenshot({ path: `ui-${bname}${variant ? '-' + variant : ''}-12-live-chat.png` });
+      // a second subscriber on the same thread (thread/resume) gets the same live events: what the TUI client gets
+      const sub = await page.evaluate(async (id) => {
+        const c = window.pwaCodex.convs().find((x) => x.id === id);
+        const rpc = await window.pwaCodex.liveClient('probe');
+        const got = []; rpc.onNote = (m, p) => got.push({ m, d: p.delta || '' });
+        const loaded = await rpc.call('thread/loaded/list', {}).catch((e) => ({ err: String(e) }));
+        await rpc.call('thread/resume', { threadId: c.sessionId });
+        await window.pwaCodex.sendTui(id, 'think about it');
+        for (let i = 0; i < 120 && !got.some((x) => x.m === 'turn/completed'); i++) await new Promise((r) => setTimeout(r, 1000));
+        rpc.close();
+        return { loaded: JSON.stringify(loaded).slice(0, 300), methods: [...new Set(got.map((x) => x.m))], reasoning: got.filter((x) => /^item\/reasoning\/.*Delta$/.test(x.m)).map((x) => x.d).join(''), text: got.filter((x) => x.m === 'item/agentMessage/delta').map((x) => x.d).join('') };
+      }, cid);
+      console.log('INFO second subscriber:', JSON.stringify(sub));
+      check('Group C: a second client on the same thread (thread/resume) receives the same live deltas and turn/completed', sub.text === 'Thought it through' && sub.methods.includes('turn/completed'), JSON.stringify({ text: sub.text, methods: sub.methods }));
+      itC = await page.evaluate((id) => window.pwaCodex.items(id), cid);
+      check('Group C: reasoning streams into the chat (summary deltas -> 💭 card)', itC.some((x) => x.c === 'harness' && /Thinking about it/.test(x.t)), JSON.stringify(itC.filter((x) => x.c === 'harness').map((x) => x.t.slice(0, 40))));
+      // tool / exec call: the command card fills from commandExecution items (+ output deltas)
+      n0 = await turns();
+      await page.evaluate((id) => window.pwaCodex.sendTui(id, 'run a command please'), cid);
+      await waitTurn(n0);
+      st = await page.evaluate((id) => window.pwaCodex.live(id), cid);
+      itC = await page.evaluate((id) => window.pwaCodex.items(id), cid);
+      console.log('INFO live exec turn:', JSON.stringify({ methods: st.conv.methods, items: itC.slice(-4), mock: MOCK.log.slice(-2) }));
+      check('Group C: exec/tool calls stream into a command card with their output', itC.some((x) => x.c === 'harness' && /hi-from-tool-42/.test(x.t)) && itC.some((x) => x.c === 'codex' && x.t === 'The tool ran'), JSON.stringify(itC.slice(-3)));
+      // file change (apply_patch)
+      n0 = await turns();
+      await page.evaluate((id) => window.pwaCodex.sendTui(id, 'edit a file please'), cid);
+      await waitTurn(n0);
+      itC = await page.evaluate((id) => window.pwaCodex.items(id), cid);
+      const fileOk = (await page.evaluate(() => window.pwaCodex.sh('cat /home/user/work/live-test.txt 2>&1'))).stdout.trim();
+      console.log('INFO live file-change turn:', JSON.stringify({ items: itC.slice(-3), file: fileOk, methods: (await page.evaluate((id) => window.pwaCodex.live(id), cid)).conv.methods }));
+      check('Group C: file changes show up live (fileChange item -> ✎ card) and the file is written', itC.some((x) => x.c === 'harness' && /^✎/.test(x.h || '') && /live-test\.txt/.test(x.h)) && /written by the mock/.test(fileOk), fileOk + ' ' + JSON.stringify(itC.filter((x) => x.h).map((x) => x.h).slice(-3)));
+      // errors: a failing request ends the turn in the error state with an error bubble
+      n0 = await turns();
+      await page.evaluate((id) => window.pwaCodex.sendTui(id, 'please fail'), cid);
+      await waitTurn(n0);
+      const ce = (await page.evaluate(() => window.pwaCodex.convs())).find((x) => x.id === cid);
+      itC = await page.evaluate((id) => window.pwaCodex.items(id), cid);
+      console.log('INFO live error turn:', JSON.stringify({ state: ce.state, error: ce.error, items: itC.slice(-2) }));
+      check('Group C: an API error streams in as an error bubble and the chat shows the error state', ce.state === 'error' && itC.some((x) => x.c === 'error'), ce.state + ' ' + ce.error);
+      // the Terminal: the tmux TUI is a --remote client of the same server, so it shows this conversation and its turns reach the chat
+      let pane = '';
+      for (let i = 0; i < 60; i++) { pane = (await page.evaluate((id) => window.pwaCodex.tmux(`capture-pane -p -t mc:c${id} -S -80`), cid)).stdout; if (/Hello from the mock|Thought it through|The tool ran/.test(pane)) break; await page.waitForTimeout(1000); }
+      const cmdline = (await page.evaluate((id) => window.pwaCodex.tmux(`list-panes -t mc:c${id} -F '#{pane_dead} #{pane_start_command}'`), cid)).stdout.trim();
+      console.log('INFO remote TUI pane:', JSON.stringify({ cmdline: cmdline.slice(0, 200), pane: pane.replace(/\s+\n/g, '\n').trim().slice(-900) }));
+      check('Group C: the Terminal TUI (codex --remote) shows the same conversation as the chat', /--remote/.test(cmdline) && /Hello from the mock|Thought it through|The tool ran/.test(pane), cmdline.slice(0, 120));
+      n0 = await turns();
+      await page.evaluate((id) => window.pwaCodex.pasteTui(id, 'Say hello from the terminal'), cid);
+      const t5 = await waitTurn(n0, 90000);
+      itC = await page.evaluate((id) => window.pwaCodex.items(id), cid);
+      console.log('INFO turn typed in the TUI:', JSON.stringify({ t5, items: itC.slice(-3) }));
+      check('Group C: a message typed in the Terminal TUI streams into the chat (same thread)', t5 && itC.some((x) => x.c === 'user' && /hello from the terminal/i.test(x.t)) && itC[itC.length - 1].c === 'codex', JSON.stringify(itC.slice(-2)));
+      await page.screenshot({ path: `ui-${bname}${variant ? '-' + variant : ''}-13-live-chat-tools.png` });
+      await page.click('#termBtn');
+      for (let i = 0; i < 20; i++) { if (/Hello from the mock|terminal/i.test(await page.evaluate(() => window.pwaCodex.termText()))) break; await page.waitForTimeout(1000); }
+      await page.screenshot({ path: `ui-${bname}${variant ? '-' + variant : ''}-14-live-terminal.png` });
+      await page.click('#termBack'); await page.waitForTimeout(300);
+      out.groupC = { live: lv, sub, mock: MOCK.log.length };
+      await page.evaluate((id) => window.pwaCodex.close(id), cid);
+    } catch (e) { check('Group C: live streaming section ran', false, String(e && e.stack || e).slice(0, 400)); }
+    await page.evaluate(() => window.pwaCodex.setLive(false)).catch(() => {});
     await page.evaluate(() => window.pwaCodex.setTestEnv(null));
 
     // ---- repeat load: shell from the SW cache, codex from the persistent disk ----

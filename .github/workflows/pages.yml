@@ -119,12 +119,12 @@ jobs:
         run: |
           npm install --no-audit --no-fund --before=2026-11-14 >/dev/null
           npx playwright install --with-deps ${{ matrix.browser }} >/dev/null
-      - name: Smoke (boot, codex --version, exec 401 via local Wisp relay, reload from cache)
+      - name: Smoke (boot, codex --version, exec 401 via local Wisp relay, live stream vs a mock API, reload from cache)
         working-directory: tests
         run: |
           set -o pipefail
           nohup node serve.mjs ../_site > serve.log 2>&1 &
-          nohup npx wisp-js-server -H 127.0.0.1 -P 5001 -L WARN > wisp.log 2>&1 &
+          nohup npx wisp-js-server -H 127.0.0.1 -P 5001 -L WARN -O '{"allow_private_ips":true}' > wisp.log 2>&1 &   # private IPs: the CI-only mock Responses API on the runner's LAN address
           sleep 3
           rc=0
           node smoke.mjs ${{ matrix.browser }} 2>&1 | tee smoke.log || rc=$?

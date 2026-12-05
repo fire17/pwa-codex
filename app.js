@@ -28,8 +28,9 @@ addEventListener('orientationchange', () => setTimeout(fitViewport, 300));
 fitViewport();
 
 // ---------- progressive setup (APK welcome status line + PWA-only stage chips) ----------
-const STEPS = [['engine', 'Engine'], ['linux', 'Linux'], ['codex', 'Codex'], ['net', 'Relay'], ['account', 'Account'], ['tmux', 'tmux']];
-const STEP_RUN = { engine: 'Starting engine…', linux: 'Preparing Linux…', codex: 'Installing Codex…', net: 'Finding the internet relay…', account: 'Checking your account…', tmux: 'Preparing tmux…' };
+const STEPS = [['engine', 'Engine'], ['linux', 'Linux'], ['codex', 'Codex'], ['net', 'Relay'], ['account', 'Account'], ['tmux', 'tmux'], ['live', 'Live']];
+const STEP_RUN = { engine: 'Starting engine…', linux: 'Preparing Linux…', codex: 'Installing Codex…', net: 'Finding the internet relay…', account: 'Checking your account…', tmux: 'Preparing tmux…', live: 'Starting the live stream…' };
+const OPTIONAL = new Set(['net', 'live']);   // their failure never replaces the main status line
 function step(k, state, text) {
   S.steps[k] = { state, text };
   const li = document.getElementById('st-' + k);
@@ -37,7 +38,7 @@ function step(k, state, text) {
   renderSetup(); renderGates();
 }
 function renderSetup() {
-  const st = S.steps, fail = STEPS.find(([k]) => st[k] && st[k].state === 'fail' && k !== 'net'), run = STEPS.find(([k]) => st[k] && st[k].state === 'run');
+  const st = S.steps, fail = STEPS.find(([k]) => st[k] && st[k].state === 'fail' && !OPTIONAL.has(k)), run = STEPS.find(([k]) => st[k] && st[k].state === 'run' && k !== 'live');
   let text, busy = false;
   if (fail) text = fail[1] + ': ' + st[fail[0]].text;
   else if (run) { busy = true; text = run[0] === 'codex' && /\d+%/.test(st.codex.text || '') ? 'Installing Codex… ' + st.codex.text.match(/\d+%/)[0] : STEP_RUN[run[0]]; }
@@ -198,6 +199,9 @@ async function boot() {
   await refreshLogin();
   S.stage = 'ready'; renderSetup(); diag();
   if (ENGINE === 'tui') ensureTmux();
+  S.liveOff = qs.get('live') === '0';
+  if (!S.liveOff && S.signedIn) ensureLive();   // started early so the first message streams at once
+  else step('live', 'idle', S.liveOff ? 'off' : 'starts with the first chat');
 }
 window.pwaCodex = { sh: (cmd, o) => sh(cmd, o), get vm() { return S.vm; } };
 function sh(cmd, o = {}) { return S.vm.exec('sh', ['-c', cmd], { timeout: 60000, ...o }); }
@@ -300,6 +304,8 @@ async function refreshLogin() {
   renderAccount();
   if (S.signedIn) { refreshLimits(); backupAuth(); }
   if (S.signedIn && was === false) notify('Signed in to Codex', 'You can go back to PWA Codex now.');
+  if (S.signedIn && S.stage === 'ready' && !S.liveOff && !L.ok) ensureLive();
+  if (!S.signedIn && L.ok && !S.testEnv) stopLive();
   if (S.signedIn && S.screen === 'welcome' && !S.autoHomed) { S.autoHomed = true; show('home'); }
   if (!S.signedIn && S.screen !== 'welcome' && was) show('welcome');
   renderSetup();
@@ -367,6 +373,99 @@ async function appServer(calls, timeoutMs = 60000) {
     return out;
   } finally { clearTimeout(timer); try { await w.close(); } catch {} try { p.kill('TERM'); } catch {} pump.catch(() => {}); }
 }
+
+// ---------- WebSocket JSON-RPC over a guest byte stream (`codex app-server proxy` stdio <-> the app-server's unix socket) ----------
+// RFC 6455 client side: HTTP upgrade, masked frames out, ping/pong, fragments, close. One JSON-RPC message per text frame.
+class WsRpc {
+  constructor(proc, name = 'ws') {
+    this.p = proc; this.name = name; this.w = proc.stdin.getWriter(); this.rd = proc.stdout.getReader();
+    this.buf = new Uint8Array(0); this.id = 0; this.pending = new Map(); this.closed = false;
+    this.onNote = null; this.onRequest = null; this.onClose = null; this.frag = []; this.notes = 0;
+    if (proc.stderr) this.errP = new Response(proc.stderr).text().catch(() => '');
+  }
+  async fill(n) {
+    while (this.buf.length < n) {
+      const { done, value } = await this.rd.read(); if (done) throw new Error(this.name + ': stream closed');
+      const b = new Uint8Array(this.buf.length + value.length); b.set(this.buf); b.set(value, this.buf.length); this.buf = b;
+    }
+  }
+  take(n) { const out = this.buf.slice(0, n); this.buf = this.buf.slice(n); return out; }
+  async handshake(host = 'localhost') {
+    const key = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))));
+    await this.w.write(new TextEncoder().encode(`GET / HTTP/1.1\r\nHost: ${host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`));
+    let end = -1;
+    for (;;) {
+      const s = new TextDecoder().decode(this.buf); end = s.indexOf('\r\n\r\n');
+      if (end >= 0) break;
+      await this.fill(this.buf.length + 1);
+    }
+    const head = new TextDecoder().decode(this.take(end + 4));
+    if (!/^HTTP\/1\.1 101/.test(head)) throw new Error(this.name + ': upgrade refused: ' + head.split('\r\n')[0]);
+    this.loop = this.readLoop().catch((e) => { this.closeAll(String(e && e.message || e)); });
+    return head.split('\r\n')[0];
+  }
+  async frame(op, payload) {
+    const n = payload.length, mask = crypto.getRandomValues(new Uint8Array(4));
+    const hdr = n < 126 ? [0x80 | op, 0x80 | n] : n < 65536 ? [0x80 | op, 0x80 | 126, n >> 8, n & 255] : [0x80 | op, 0x80 | 127, 0, 0, 0, 0, (n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255];
+    const out = new Uint8Array(hdr.length + 4 + n); out.set(hdr); out.set(mask, hdr.length);
+    for (let i = 0; i < n; i++) out[hdr.length + 4 + i] = payload[i] ^ mask[i & 3];
+    this.wq = (this.wq || Promise.resolve()).then(() => this.w.write(out));
+    return this.wq;
+  }
+  async readLoop() {
+    for (;;) {
+      await this.fill(2);
+      const b0 = this.buf[0], b1 = this.buf[1]; let n = b1 & 127, off = 2;
+      if (n === 126) { await this.fill(4); n = (this.buf[2] << 8) | this.buf[3]; off = 4; }
+      else if (n === 127) { await this.fill(10); n = this.buf[6] * 16777216 + ((this.buf[7] << 16) | (this.buf[8] << 8) | this.buf[9]); off = 10; }
+      const masked = b1 & 128; await this.fill(off + (masked ? 4 : 0) + n);
+      this.take(off); const mk = masked ? this.take(4) : null; const data = this.take(n);
+      if (mk) for (let i = 0; i < n; i++) data[i] ^= mk[i & 3];
+      const op = b0 & 15;
+      if (op === 9) { this.frame(10, data); continue; }
+      if (op === 8) { this.closeAll('closed by server'); return; }
+      if (op === 10) continue;
+      this.frag.push(data);
+      if (!(b0 & 128)) continue;
+      const all = this.frag.length === 1 ? this.frag[0] : (() => { const t = new Uint8Array(this.frag.reduce((a, x) => a + x.length, 0)); let o = 0; for (const x of this.frag) { t.set(x, o); o += x.length; } return t; })();
+      this.frag = [];
+      let m; try { m = JSON.parse(new TextDecoder().decode(all)); } catch { continue; }
+      this.dispatch(m);
+    }
+  }
+  dispatch(m) {
+    if (m.id != null && (m.result !== undefined || m.error !== undefined) && this.pending.has(m.id)) { const f = this.pending.get(m.id); this.pending.delete(m.id); f(m); return; }
+    if (m.id != null && m.method) {   // server -> client request (approvals, elicitations): never block a turn on the phone
+      const r = this.onRequest ? this.onRequest(m) : null;
+      this.send({ jsonrpc: '2.0', id: m.id, result: r || { decision: 'accept' } }); return;
+    }
+    if (m.method) { this.notes++; try { this.onNote && this.onNote(m.method, m.params || {}); } catch (e) { S.diag.liveNoteError = String(e && e.message || e); } }
+  }
+  send(o) { return this.frame(1, new TextEncoder().encode(JSON.stringify(o))); }
+  call(method, params, ms = 60000) {
+    if (this.closed) return Promise.reject(new Error(this.name + ': closed'));
+    const id = ++this.id;
+    return new Promise((res, rej) => {
+      const t = setTimeout(() => { this.pending.delete(id); rej(new Error(method + ': timeout')); }, ms);
+      this.pending.set(id, (m) => { clearTimeout(t); m.error ? rej(Object.assign(new Error(method + ': ' + (m.error.message || JSON.stringify(m.error))), { rpc: m.error })) : res(m.result); });
+      this.send({ jsonrpc: '2.0', id, method, params });
+    });
+  }
+  async init(name = 'pwa_codex') {
+    await this.handshake();
+    const r = await this.call('initialize', { clientInfo: { name, title: 'PWA Codex', version: BUILD }, capabilities: { experimentalApi: true } });
+    await this.send({ jsonrpc: '2.0', method: 'initialized' });
+    return r;
+  }
+  closeAll(why) {
+    if (this.closed) return; this.closed = true; this.why = why;
+    for (const f of this.pending.values()) f({ error: { message: why } }); this.pending.clear();
+    try { this.p.kill('TERM'); } catch {}
+    try { this.onClose && this.onClose(why); } catch {}
+  }
+  close() { this.closeAll('closed'); }
+}
+window.pwaCodex.WsRpc = WsRpc;
 
 // ---------- usage limits (MainActivity.showUsage/addWindow/miniBar) ----------
 function fmtWindow(w, fallback) {
@@ -670,6 +769,7 @@ setInterval(() => { if (S.screen === 'home') renderHome(); }, 30000);
 // ---- chat screen (ChatActivity.makeView / bind / statusText) ----
 function itemEl(it) {
   const d = document.createElement('div');
+  if (it.id) d.dataset.iid = it.id;
   if (it.c === 'harness') {
     d.className = 'it harness'; d.innerHTML = '<div class="hc"><div class="hh"></div><div class="hb" hidden></div></div>';
     d.querySelector('.hh').textContent = it.h || ''; const b = d.querySelector('.hb'); b.textContent = String(it.t || '').slice(-6000);
@@ -683,11 +783,11 @@ function appendEl(it) {
   const m = $('#msgs'), atBottom = m.scrollTop + m.clientHeight >= m.scrollHeight - 80;
   m.appendChild(itemEl(it)); if (atBottom) m.scrollTop = m.scrollHeight;
 }
-function addItem(c, cls, text, head) {
-  const it = { c: cls, t: String(text), at: Date.now() }; if (head) it.h = head;
+function addItem(c, cls, text, head, iid) {
+  const it = { c: cls, t: String(text), at: Date.now() }; if (head) it.h = head; if (iid) it.id = iid;
   (c.items || (c.items = [])).push(it); c.dirty = true;
   if (cls === 'user' || cls === 'codex') c.lastAt = it.at;
-  if (cls === 'codex') c.preview = oneLine(text, 90);
+  if (cls === 'codex' && text) c.preview = oneLine(text, 90);
   if (C.cur === c) appendEl(it);
   saveConvs(); renderHome();
 }
@@ -745,6 +845,8 @@ function closeConv(c) {   // Close stops its Codex process; the chat moves to Pa
   dropWaiter(c); if (c.state === 'waiting') c.state = 'idle';
   if (c.engine === 'tui') closeTui(c);
   if (!stopTurn(c) && c.state === 'running') c.state = 'idle';
+  if (c.slot && c.state !== 'running') releaseTurn(c);
+  if (c.live && L.rpc && c.sessionId) { L.rpc.call('thread/unsubscribe', { threadId: c.sessionId }).catch(() => {}); L.threads.delete(c.sessionId); c.live = false; }
   if (C.cur === c) { C.cur = null; show('home'); }
   saveConvs(0); renderHome();
 }
@@ -857,7 +959,7 @@ window.pwaCodex.accountForTest = (acct) => { const keep = S.account; S.account =
   const out = { name: $('#homeName').textContent, line: $('#homeAccount').hidden ? '' : $('#homeAccount').textContent, card: $('#acctName').textContent, meta: $('#acctMeta').textContent, initials: $('#homePic').textContent };
   S.account = keep; renderAccount(); return out; };
 window.pwaCodex.turnCap = () => ({ cap: turnCap(), ram: S.vm && S.vm.memoryMiB, active: RUN.active, waiting: RUN.waiters.length });
-window.pwaCodex.items = async (id) => { const c = C.list.find((x) => x.id === id); if (!c) return []; await loadItems(c); return c.items.map((x) => ({ c: x.c, t: String(x.t).slice(0, 400) })); };
+window.pwaCodex.items = async (id) => { const c = C.list.find((x) => x.id === id); if (!c) return []; await loadItems(c); return c.items.map((x) => ({ c: x.c, t: String(x.t).slice(0, 400), ...(x.h ? { h: x.h } : {}) })); };
 window.pwaCodex.runTurn = (id, text) => { const c = C.list.find((x) => x.id === id); return c ? runTurn(c, text) : null; };
 window.pwaCodex.flushConvs = () => { clearTimeout(saveTimer); return (saveChain = saveChain.then(flushConvs)); };
 
@@ -938,6 +1040,10 @@ const T = new Map();   // conv id -> { ready, since, pending: [], rollout, off, 
 const win = (c) => TSESS + ':c' + c.id;
 function tstate(c) { let t = T.get(c.id); if (!t) T.set(c.id, (t = { ready: false, since: Date.now(), pending: [], rollout: c.rollout || null, off: c.rollOff || 0, buf: '', pane: '', restarts: 0, turn: new Set(), calls: new Map(), echo: [] })); return t; }
 function codexTuiCmd(c) {
+  if (liveOn(c) && L.caps && L.caps.remote) {   // a client of the account's app-server: same thread, same live events as the chat
+    const rs = 'resume ' + q(c.sessionId);
+    return 'unset NO_COLOR; cd /home/user/work 2>/dev/null; exec codex ' + (L.caps.resumeRemote ? rs + ' --remote ' + L.remoteUrl : '--remote ' + L.remoteUrl + ' ' + rs);
+  }
   let s = 'unset NO_COLOR; cd /home/user/work 2>/dev/null; exec codex';
   if (c.sessionId) s += ' resume ' + q(c.sessionId);
   if (TM.noDaemon) s += ' --no-daemon';
@@ -953,7 +1059,7 @@ async function launchTui(c) {
     const live = (await shT(tmux(`list-windows -t ${TSESS} -F '#{window_name}'`), 8000)).stdout.split('\n').map((x) => x.trim()).filter((x) => /^c[a-z0-9]+$/.test(x) && x !== 'c' + c.id);
     const idle = live.map((w) => C.list.find((x) => 'c' + x.id === w)).filter((x) => x && x.state !== 'running' && x.state !== 'waiting').sort((a, b) => (a.lastAt || 0) - (b.lastAt || 0));
     for (let n = live.length; n >= turnCap() && idle.length; n--) { const o = idle.shift(); closeTui(o); S.diag.tuiEvicted = (S.diag.tuiEvicted || 0) + 1; }
-    t.ready = false; t.since = Date.now(); t.launchedAt = Date.now();
+    t.ready = false; t.since = Date.now(); t.launchedAt = Date.now(); t.remote = liveOn(c) && !!(L.caps && L.caps.remote); t.deadNoted = false;
     const env = Object.entries(S.testEnv || {}).map(([k, v]) => '-e ' + q(k + '=' + v)).join(' ');
     const cmd = q(codexTuiCmd(c));
     const r = await sh(tmux(`list-windows -t ${TSESS} -F '#{window_name}'`) + ` | grep -qx c${c.id} && ` +
@@ -972,6 +1078,24 @@ async function sendTui(c, text) {
   if (!(await acquireTurn(c))) { setState(c, 'idle'); return; }
   t.firstSendAt = t.firstSendAt || Date.now();
   setState(c, 'running');
+  // live path: the chat subscribes to the thread on the app-server and starts the turn there; the tmux TUI
+  // (a --remote client of the same server) shows it too. Falls back to paste-into-TUI + rollout if it fails.
+  if (!S.liveOff) {
+    try {
+      // a TUI that owns the thread in its own process (pre-live window) must go first: one writer per thread
+      if (!t.remote && (await tuiAlive(c))) { await sh(tmux(`kill-window -t ${win(c)} 2>/dev/null`)).catch(() => {}); t.ready = false; }
+      if (await liveBind(c)) {
+        c.activity = 'thinking…'; renderChatState();
+        await liveSend(c, text);
+        // the Terminal's TUI joins the same thread as a --remote client (after the turn started, so the thread exists on disk)
+        if (L.caps.remote && (!t.remote || !(await tuiAlive(c)))) launchTui(c).then(startTuiPoll).catch((e) => { S.diag.liveTuiError = String(e && e.message || e); });
+        return;
+      }
+    } catch (e) {
+      S.diag.liveSendError = String(e && e.message || e);
+      if (liveOn(c)) { c.error = oneLine(String(e.message || e), 120); addItem(c, 'error', String(e.message || e)); setState(c, 'error'); return; }
+    }
+  }
   try {
     const alive = await tuiAlive(c);
     if (!alive) { t.pending.push(text); await launchTui(c); }
@@ -994,6 +1118,11 @@ async function pasteTui(c, text) {
 }
 function stopTui(c) {   // Esc is Codex's interrupt (TmuxEngine.interrupt)
   const t = tstate(c); t.pending = []; t.stopAt = Date.now();
+  if (liveOn(c)) {   // live: turn/interrupt on the shared thread (the TUI sees it stop too)
+    if (c.turnId) L.rpc.call('turn/interrupt', { threadId: c.sessionId, turnId: c.turnId }).catch((e) => { S.diag.liveStopError = String(e.message || e); });
+    setTimeout(() => { if (t.stopAt && c.state === 'running') { t.stopAt = 0; addItem(c, 'info', "Codex didn't confirm the stop."); setState(c, 'idle'); } }, 8000);
+    return;
+  }
   sh(tmux(`send-keys -t ${win(c)} Escape`)).catch(() => {});
   setTimeout(() => { if (t.stopAt && c.state === 'running') { t.stopAt = 0; addItem(c, 'info', "Codex didn't stop; restarting it."); launchTui(c).catch(() => {}); setState(c, 'idle'); } }, 5000);
 }
@@ -1016,6 +1145,10 @@ async function pollTui() {
       const t = tstate(c);
       const needPane = !t.ready || f[1] === '1' || c.state === 'running' || (C.cur === c && S.screen === 'chat');
       if (needPane) t.pane = (await shT(tmux(`capture-pane -p -t ${win(c)} -S -25`), 8000)).stdout.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+      if (f[1] === '1' && c.live) {   // live: the TUI is only a viewer; the chat keeps streaming. Note it once; the Terminal relaunches it.
+        if (!t.deadNoted) { t.deadNoted = true; S.diag.liveTuiExit = { status: f[2], pane: t.pane.split('\n').filter((s) => s.trim()).slice(-8).join('\n') }; }
+        continue;
+      }
       if (f[1] === '1') {   // Codex exited: say why once, restart (resume keeps the conversation), stop after repeats
         const why = t.pane.split('\n').map((s) => s.trim()).filter((s) => s && !/^Pane is dead/.test(s)).slice(-6).join('\n');
         if (t.restarts >= 2) { if (c.state !== 'error') { c.error = 'Codex exits the same way every time'; addItem(c, 'error', 'Codex exited (status ' + f[2] + ')' + (why ? ':\n' + why : '')); setState(c, 'error'); } continue; }
@@ -1029,6 +1162,7 @@ async function pollTui() {
         const qd = t.pending.splice(0); for (const s of qd) await pasteTui(c, s);
         if (!qd.length && c.state === 'starting') setState(c, 'idle');
       }
+      if (c.live) continue;   // the live stream carries everything; the rollout would only duplicate it
       await discoverRollout(c, t);
       await readRollout(c, t);
       if (t.firstSendAt && !t.rollout && Date.now() - t.firstSendAt > 20000 && !t.diagShown) {
@@ -1063,7 +1197,8 @@ async function discoverRollout(c, t) {
   if (sid) { const b = await list(sid); if (b.length) { setRollout(c, t, b[0][1]); return; } if (c.sessionId) return; }
   const claimed = new Set([...T.entries()].filter(([id]) => id !== c.id).map(([, o]) => o.rollout).filter(Boolean));
   const since = Math.floor(((t.launchedAt || t.since) - 5000) / 1000);
-  for (const [mt, p] of await list('')) { if (mt < since) break; if (!claimed.has(p)) { setRollout(c, t, p); return; } }
+  const liveIds = [...L.threads.keys()];
+  for (const [mt, p] of await list('')) { if (mt < since) break; if (!claimed.has(p) && !liveIds.some((id) => p.includes(id))) { setRollout(c, t, p); return; } }
 }
 function setRollout(c, t, p) {
   if (c.rollout !== p) { c.rollOff = 0; t.off = 0; }
@@ -1134,6 +1269,223 @@ function turnDone(c) {
   if (!seen) notify('Codex finished', c.title);
 }
 
+// ---------- live stream (notes/live-stream-design.md): ONE `codex app-server --listen unix://` per account ----------
+// The tmux TUI is a client of it (`codex --remote unix:// resume <thread>`), and so is the chat (via `codex app-server
+// proxy` + a WebSocket upgrade). Both subscribe to the same thread, so every event (deltas, reasoning, exec output,
+// file changes, errors) reaches the chat as it is produced, and the Terminal shows the same conversation.
+// The rollout file stays the fallback (and cold history) when the live server is unavailable.
+const L = (window.pwaLive = { srv: null, rpc: null, home: null, ok: false, busy: null, error: '', caps: null, threads: new Map(), counts: {}, srvErr: '' });
+const liveHome = () => (S.testEnv && S.testEnv.CODEX_HOME) || '/home/user/.codex';
+const liveEnv = () => (S.testEnv ? { ...S.testEnv } : undefined);
+async function liveCaps() {
+  if (L.caps) return L.caps;
+  const r = await shT('codex app-server --help 2>&1 | head -30; echo =====; codex --help 2>&1 | grep -iE "remote|daemon"; echo =====; codex resume --help 2>&1 | grep -iE "remote"; echo =====; codex app-server proxy --help 2>&1 | head -12', 40000);
+  const [a = '', b = '', c = '', d = ''] = r.stdout.split('=====');
+  L.caps = { listen: /--listen/.test(a), unix: /unix/i.test(a), remote: /--remote/.test(b), resumeRemote: /--remote/.test(c), proxy: (/--sock/.test(d) || /Usage:.*app-server proxy/i.test(d)) && !/^error:/im.test(d), help: r.stdout.slice(0, 4000) };
+  S.diag.liveCaps = { listen: L.caps.listen, unix: L.caps.unix, remote: L.caps.remote, resumeRemote: L.caps.resumeRemote, proxy: L.caps.proxy };
+  return L.caps;
+}
+async function stopLive() {
+  const rpc = L.rpc, srv = L.srv; L.rpc = null; L.srv = null; L.ok = false; L.threads.clear();
+  for (const c of C.list) c.live = false;
+  if (rpc) rpc.close();
+  if (srv) { try { srv.kill('TERM'); } catch {} await Promise.race([srv.ended.catch(() => {}), new Promise((r) => setTimeout(r, 3000))]); try { srv.kill('KILL'); } catch {} }
+}
+// a raw connected client (the chat's own, or a probe); `codex app-server proxy` bridges stdio to the account's socket
+const LIVE_PORT = 4590;   // only when this codex has no `app-server proxy`: ws:// on guest loopback, reached with vm.connect
+async function liveClient(name) {
+  let p;
+  if (L.transport === 'tcp') { const s = await S.vm.connect(LIVE_PORT); p = { stdin: s.writable, stdout: s.readable, kill: () => { try { s.close(); } catch {} } }; }
+  else p = await S.vm.spawn('codex', ['app-server', 'proxy'], { pty: false, ...(liveEnv() ? { env: liveEnv() } : {}) });
+  const rpc = new WsRpc(p, name);
+  try { await withTimeout(rpc.init(), 30000); } catch (e) { const err = await Promise.race([rpc.errP, new Promise((r) => setTimeout(() => r(''), 1000))]); rpc.close(); throw new Error(String(e.message || e) + (err ? ' | ' + oneLine(err, 200) : '')); }
+  return rpc;
+}
+async function ensureLive() {
+  if (S.liveOff || !S.vm) return false;
+  const home = liveHome();
+  if (L.ok && L.home === home && L.rpc && !L.rpc.closed) return true;
+  if (L.busy) return L.busy;
+  L.busy = (async () => {
+    try {
+      step('live', 'run', 'starting app-server…');
+      const caps = await liveCaps();
+      if (!caps.listen) throw new Error('this codex has no app-server --listen');
+      await stopLive();
+      L.home = home; L.srvErr = ''; L.transport = caps.proxy ? 'unix' : 'tcp';
+      L.remoteUrl = L.transport === 'unix' ? 'unix://' : 'ws://127.0.0.1:' + LIVE_PORT;
+      const sock = home + '/app-server-control/app-server-control.sock';
+      L.srv = await S.vm.spawn('sh', ['-c', 'umask 077; mkdir -p "$CODEX_HOME"; exec codex app-server --listen "$1"', 'sh', L.remoteUrl], { pty: false, cwd: '/home/user/work', env: { ...(liveEnv() || {}), CODEX_HOME: home } });
+      L.srv.stdout.cancel().catch(() => {});
+      const srv = L.srv;
+      (async () => { const rd = srv.stderr.pipeThrough(new TextDecoderStream()).getReader(); for (;;) { const { done, value } = await rd.read(); if (done) break; L.srvErr = (L.srvErr + value).slice(-3000); } })().catch(() => {});
+      srv.ended.then((e) => { if (L.srv === srv) { L.ok = false; L.error = 'app-server exited ' + JSON.stringify(e); step('live', 'fail', 'app-server stopped — tap to restart'); } }).catch(() => {});
+      let up = false;
+      for (let i = 0; i < 60 && !up; i++) {
+        if (L.transport === 'unix') up = (await shT(`test -S "$(readlink -f ${q(sock)})" && echo up`, 5000)).stdout.includes('up');
+        else up = await S.vm.connect(LIVE_PORT).then((s) => { s.close(); return true; }, () => false);
+        if (!up) await new Promise((r) => setTimeout(r, 500));
+      }
+      if (!up) throw new Error('app-server did not listen on ' + (L.transport === 'unix' ? sock : L.remoteUrl) + (L.srvErr ? ': ' + oneLine(L.srvErr, 200) : ''));
+      if (L.transport === 'unix') L.sock = (await shT(`readlink -f ${q(sock)}; stat -c '%a %U' ${q(sock)} "$(readlink -f ${q(sock)})" "$(dirname "$(readlink -f ${q(sock)})")" 2>&1 | tr '\\n' ' '`, 5000)).stdout.trim();
+      const rpc = await liveClient('chat');
+      rpc.onNote = onLiveNote;
+      rpc.onClose = (why) => { if (L.rpc === rpc) { L.ok = false; L.rpc = null; L.threads.clear();
+        for (const c of C.list) { if (c.live && (c.state === 'running' || c.state === 'waiting')) { c.error = 'Live stream lost: ' + oneLine(why, 80); setState(c, 'error'); } c.live = false; } step('live', 'fail', 'disconnected — tap to retry'); S.diag.liveClosed = why; } };
+      L.rpc = rpc; L.ok = true; L.error = '';
+      step('live', 'ok', 'app-server (' + L.transport + ') · shared with tmux');
+    } catch (e) { L.ok = false; L.error = String(e && e.message || e); S.diag.liveError = L.error; step('live', 'fail', oneLine(L.error, 90) + ' — tap to retry'); }
+    finally { L.busy = null; renderGates(); }
+    return L.ok;
+  })();
+  return L.busy;
+}
+document.getElementById('st-live').addEventListener('click', () => { if (!L.ok && !L.busy && S.vm) { S.liveOff = false; ensureLive(); } });
+function liveOn(c) { return !!(L.ok && c && c.sessionId && L.threads.get(c.sessionId) === c); }
+const threadParams = (c) => ({ cwd: '/home/user/work', approvalPolicy: 'never', sandbox: 'danger-full-access', ...(c.model ? { model: c.model } : {}) });
+// subscribe the chat to c's thread: thread/start for a new chat, thread/resume (second subscriber, or a load from history) otherwise
+async function liveBind(c) {
+  if (!(await ensureLive())) return false;
+  if (liveOn(c)) return true;
+  if (!c.sessionId) {
+    const r = await L.rpc.call('thread/start', threadParams(c));
+    c.sessionId = r.thread.id;
+    if (r.model && !c.model) c.model = r.model;
+  } else {
+    const r = await L.rpc.call('thread/resume', { threadId: c.sessionId, ...threadParams(c) });
+    await loadItems(c);
+    if (!c.items.length && r.thread && r.thread.turns) for (const turn of r.thread.turns) for (const it of turn.items || []) liveItem(c, it, true);
+  }
+  L.threads.set(c.sessionId, c); c.live = true; c.engine = 'tui'; saveConvs();
+  return true;
+}
+async function liveSend(c, text) {
+  const p = { threadId: c.sessionId, input: [{ type: 'text', text }] };
+  if (c.model) p.model = c.model;
+  if (c.effort) p.effort = c.effort;
+  const r = await L.rpc.call('turn/start', p, 120000);
+  if (r && r.turn) c.turnId = r.turn.id;
+}
+// ---- live events -> chat items (CodexService.handle / applyItem) ----
+function findIt(c, iid) { const a = c.items || []; for (let i = a.length - 1; i >= 0 && i >= a.length - 400; i--) if (a[i].id === iid) return a[i]; return null; }
+function updateEl(it) {
+  if (!it.id) return;
+  const el = document.querySelector(`#msgs [data-iid="${CSS.escape(it.id)}"]`); if (!el) return;
+  const m = $('#msgs'), atBottom = m.scrollTop + m.clientHeight >= m.scrollHeight - 80;
+  if (it.c === 'harness') { el.querySelector('.hh').textContent = it.h || ''; el.querySelector('.hb').textContent = String(it.t || '').slice(-6000); }
+  else el.querySelector('.bub').textContent = it.t;
+  if (atBottom) m.scrollTop = m.scrollHeight;
+}
+function liveDelta(c, iid, cls, head, delta) {
+  let it = findIt(c, iid);
+  if (!it) { addItem(c, cls, '', head, iid); it = findIt(c, iid); }
+  it.t += delta; if (it.t.length > 20000) it.t = it.t.slice(-16000);
+  if (head && !it.h) it.h = head;
+  c.dirty = true; c.liveDeltas = (c.liveDeltas || 0) + 1;
+  if (cls === 'codex') { c.preview = oneLine(it.t, 90); (c.liveTrace || (c.liveTrace = [])).push(it.t.length); if (c.liveTrace.length > 200) c.liveTrace.shift(); }
+  if (C.cur === c) updateEl(it);
+  saveConvs(800);
+}
+function liveSet(c, iid, cls, text, head) {
+  let it = findIt(c, iid);
+  if (!it) { if (!text && !head) return; addItem(c, cls, text || '', head, iid); return; }
+  if (text != null && text !== '') it.t = text;
+  if (head) it.h = head;
+  if (cls === 'codex' && it.t) { c.preview = oneLine(it.t, 90); c.lastAt = Date.now(); }
+  c.dirty = true; if (C.cur === c) updateEl(it); saveConvs();
+}
+function liveItem(c, j, done) {
+  if (!j) return;
+  const t = tstate(c), iid = j.id || 'x' + Date.now();
+  const join = (a) => (a || []).map((x) => (x && (x.text || (x.type === 'text' && x.text))) || '').join('');
+  switch (j.type) {
+    case 'userMessage': {
+      if (findIt(c, iid)) return;
+      const s = join(j.content).trim(); if (!s) return;
+      if ((t.skip || (t.skip = new Set())).has(iid)) return;
+      if (t.echo.length && t.echo[0] === s) { t.echo.shift(); t.skip.add(iid); return; }   // our own message, already shown
+      addItem(c, 'user', s, null, iid); if (!c.title || c.title === 'New chat') c.title = oneLine(s, 50);
+      return;
+    }
+    case 'agentMessage': if (done || j.text) liveSet(c, iid, 'codex', j.text || '', null); return;
+    case 'reasoning': {
+      const s = (j.summary || []).map((x) => (typeof x === 'string' ? x : x && x.text) || '').filter(Boolean).join('\n\n') || (done ? (j.content || []).map((x) => (typeof x === 'string' ? x : x && x.text) || '').join('') : '');
+      if (done && s) liveSet(c, iid, 'harness', s, '💭 reasoning');
+      return;
+    }
+    case 'commandExecution': {
+      const cmd = [].concat(j.command || '').join(' ').replace(/^(\/bin\/)?(ba)?sh -l?c /, '');
+      const head = '$ ' + cmd + (j.exitCode != null ? '   [exit ' + j.exitCode + ']' : j.status && j.status !== 'inProgress' ? '   [' + j.status + ']' : '');
+      if (!done) { c.activity = 'running `' + oneLine(cmd, 40) + '`…'; if (C.cur === c) renderChatState(); }
+      liveSet(c, iid, 'harness', done && j.aggregatedOutput != null ? String(j.aggregatedOutput).slice(-16000) : null, head);
+      if (!findIt(c, iid)) addItem(c, 'harness', '', head, iid);
+      return;
+    }
+    case 'fileChange': {
+      const ch = j.changes || [];
+      const head = '✎ ' + (ch.map((f) => ((f.kind && (f.kind.type || f.kind)) || 'edit') + ' ' + f.path).join(', ') || 'file changes') + (j.status && j.status !== 'inProgress' ? '  (' + j.status + ')' : '');
+      if (!done) { c.activity = 'editing files…'; if (C.cur === c) renderChatState(); }
+      liveSet(c, iid, 'harness', done ? ch.map((f) => f.diff || '').join('\n').slice(0, 16000) : null, head);
+      if (!findIt(c, iid)) addItem(c, 'harness', '', head, iid);
+      return;
+    }
+    case 'mcpToolCall': case 'dynamicToolCall': {
+      const head = '⚙ ' + [j.server, j.tool].filter(Boolean).join(' · ') + (j.status && j.status !== 'inProgress' ? '  (' + j.status + ')' : '');
+      const out = done ? (j.error ? 'error: ' + JSON.stringify(j.error) : j.result != null ? JSON.stringify(j.result) : '') : null;
+      liveSet(c, iid, 'harness', out && out.slice(0, 6000), head); if (!findIt(c, iid)) addItem(c, 'harness', '', head, iid);
+      return;
+    }
+    case 'webSearch': liveSet(c, iid, 'harness', '', '🔎 ' + (j.query || 'web search')); if (!done) { c.activity = 'searching the web…'; if (C.cur === c) renderChatState(); } return;
+    case 'plan': if (done) liveSet(c, iid, 'harness', j.text || '', '☰ plan'); return;
+    case 'contextCompaction': if (done && !findIt(c, iid)) addItem(c, 'info', 'Conversation compacted.', null, iid); return;
+    case 'enteredReviewMode': case 'exitedReviewMode': if (done) liveSet(c, iid, 'harness', j.review || '', j.type === 'enteredReviewMode' ? '🔍 review' : '🔍 review done'); return;
+    default: if (done && !findIt(c, iid)) addItem(c, 'harness', JSON.stringify(j).slice(0, 2000), '• ' + j.type, iid);
+  }
+}
+function onLiveNote(method, p) {
+  L.counts[method] = (L.counts[method] || 0) + 1;
+  const tid = p.threadId || (p.thread && p.thread.id);
+  const c = tid && L.threads.get(tid); if (!c) return;
+  if (!c.items) { loadItems(c).then(() => onLiveNote(method, p)); return; }
+  (c.liveMethods || (c.liveMethods = new Set())).add(method);
+  const t = tstate(c);
+  switch (method) {
+    case 'turn/started': c.turnId = (p.turn && p.turn.id) || c.turnId; t.turn.clear(); c.error = ''; c.activity = 'thinking…'; if (c.state !== 'running') setState(c, 'running'); else if (C.cur === c) renderChatState(); return;
+    case 'turn/completed': {
+      const st = p.turn && p.turn.status; c.turnId = null; c.activity = ''; t.stopAt = 0;
+      if (st === 'failed') { const m = (p.turn.error && p.turn.error.message) || 'Turn failed'; c.error = oneLine(m, 120); if (!c.liveErrShown) addItem(c, 'error', m); c.liveErrShown = false; setState(c, 'error'); return; }
+      c.liveErrShown = false;
+      if (st === 'interrupted') { addItem(c, 'info', 'Stopped.'); setState(c, 'idle'); return; }
+      turnDone(c); return;
+    }
+    case 'item/started': case 'item/completed': liveItem(c, p.item, method === 'item/completed'); return;
+    case 'item/agentMessage/delta': liveDelta(c, p.itemId, 'codex', null, p.delta || ''); return;
+    case 'item/reasoning/summaryTextDelta': case 'item/reasoning/textDelta': liveDelta(c, p.itemId, 'harness', '💭 reasoning', p.delta || ''); return;
+    case 'item/reasoning/summaryPartAdded': { const it = findIt(c, p.itemId); if (it && it.t) liveDelta(c, p.itemId, 'harness', '💭 reasoning', '\n\n'); return; }
+    case 'item/commandExecution/outputDelta': case 'item/fileChange/outputDelta': liveDelta(c, p.itemId, 'harness', method.includes('command') ? '$ …' : '✎ …', p.delta || ''); return;
+    case 'item/plan/delta': liveDelta(c, p.itemId, 'harness', '☰ plan', p.delta || ''); return;
+    case 'thread/tokenUsage/updated': { const u = p.tokenUsage; if (u && u.total) c.tokens = u.total.totalTokens; return; }
+    case 'thread/compacted': addItem(c, 'info', 'Conversation compacted.'); return;
+    case 'model/rerouted': addItem(c, 'info', 'Model rerouted to ' + (p.toModel || p.model || '?')); return;
+    case 'error': {
+      const m = (p.error && p.error.message) || p.message || 'Error';
+      if (p.willRetry) { c.activity = 'retrying: ' + oneLine(m, 40); if (C.cur === c) renderChatState(); return; }
+      c.error = oneLine(m, 120); c.liveErrShown = true; addItem(c, 'error', m); return;
+    }
+    case 'thread/name/updated': if (p.name) { c.title = oneLine(p.name, 50); saveConvs(); renderHome(); if (C.cur === c) renderChatState(); } return;
+    default:
+  }
+}
+window.pwaCodex.liveCaps = () => liveCaps();
+window.pwaCodex.ensureLive = () => ensureLive();
+window.pwaCodex.stopLive = () => stopLive();
+window.pwaCodex.setLive = async (on) => { S.liveOff = !on; if (!on) { await stopLive(); step('live', 'idle', 'off'); return false; } return ensureLive(); };
+window.pwaCodex.liveClient = (name) => liveClient(name);
+window.pwaCodex.pasteTui = (id, text) => { const c = C.list.find((x) => x.id === id); return c ? pasteTui(c, text) : null; };
+window.pwaCodex.live = (id) => { const c = id && C.list.find((x) => x.id === id);
+  return { ok: L.ok, home: L.home, error: L.error, sock: L.sock, transport: L.transport, remoteUrl: L.remoteUrl, srvPid: L.srv && L.srv.pid, srvErr: L.srvErr.slice(-800), counts: L.counts, threads: [...L.threads.keys()],
+    conv: c ? { on: liveOn(c), sessionId: c.sessionId, deltas: c.liveDeltas || 0, trace: (c.liveTrace || []).slice(-20), methods: [...(c.liveMethods || [])], state: c.state, turnId: c.turnId || null } : null }; };
+
 // ---------- Terminal: xterm.js attached to the tmux window (current chat / main shell / other open chats) ----------
 const TT = { term: null, fit: null, pty: null, target: null, ctrl: false };
 function loadScript(src) { return new Promise((res, rej) => { const s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = () => rej(new Error('load ' + src)); document.head.appendChild(s); }); }
@@ -1158,7 +1510,7 @@ async function openTerminal(target) {
     if (!(await ensureTmux())) { $('#termTitle').textContent = 'tmux: ' + TM.error; return; }
     target = target || (C.cur && S.prevScreen === 'chat' ? 'c' + C.cur.id : 'main');
     const conv = /^c/.test(target) ? C.list.find((x) => 'c' + x.id === target) : null;
-    if (conv && !(await tuiAlive(conv))) { await launchTui(conv); startTuiPoll(); }
+    if (conv && (!(await tuiAlive(conv)) || (conv.live && !tstate(conv).remote))) { await launchTui(conv); startTuiPoll(); }
     if (!TT.term) {
       TT.term = new window.Terminal({ fontFamily: 'ui-monospace, Menlo, monospace', fontSize: 13, cursorBlink: true, scrollback: 5000,
         theme: { background: '#0d0d0d', foreground: '#ececec', cursor: '#ececec', selectionBackground: '#303030' } });
