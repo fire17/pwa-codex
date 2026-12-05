@@ -138,11 +138,12 @@ async function ensureCodex() {
   const have = await sh('cat /usr/local/lib/codex.sha256 2>/dev/null; test -x /usr/local/bin/codex && echo X', { user: 'root' });
   if (want && have.stdout.includes(want) && have.stdout.includes('X')) { S.codexSource = 'disk'; return codexReady(); }
   S.codexSource = 'download';
+  try { const kc = await caches.open('pwacodex-blobs'); if (await kc.match(new URL('codex.zst?sha=' + want, location.href).href)) S.codexSource = 'cache'; } catch {}
   const total = B.codexZstBytes || 0;
   const sub = await S.vm.spawn('sh', ['-c', 'mkdir -p /usr/local/lib && cat > /usr/local/bin/codex.part'], { pty: false, user: 'root' });
   sub.stdout.cancel(); sub.stderr.cancel();
   const w = sub.stdin.getWriter();
-  const res = await fetch('codex.zst?v=' + BUILD);
+  const res = await fetch('codex.zst?sha=' + want);
   if (!res.ok) throw new Error('codex.zst ' + res.status);
   const reader = res.body.getReader();
   let got = 0, out = [];
@@ -238,11 +239,26 @@ function notify(title, body) {
       .catch(() => new Notification(title, { body }));
   } catch {}
 }
+// The sign-in tab ends on http://localhost:1455/auth/callback?code=…&state=… (a black "can't connect" page on
+// the phone: nothing listens on the phone's own 127.0.0.1). The user copies that address; the page forwards
+// the exact path + query to the SAME `codex login` process inside Linux (its PKCE verifier and state live
+// there) through vm.fetch (guest loopback over vsock). The process is never restarted between tab and paste.
+function loginUi(phase, msg) {
+  S.loginPhase = phase;
+  $('#loginSteps').hidden = phase !== 'waiting';
+  $('#pasteBox').hidden = phase !== 'waiting';
+  $('#authLink').hidden = !(phase === 'waiting' && S.authUrl);
+  $('#signin').textContent = phase === 'waiting' ? 'Restart sign-in' : (S.askedNotify || !('Notification' in window) || Notification.permission !== 'default') ? 'Sign in with ChatGPT' : 'Sign in with ChatGPT';
+  if (msg !== undefined) $('#loginMsg').textContent = msg;
+}
 async function signIn(deviceAuth) {
-  if (S.login) { try { S.login.kill('KILL'); } catch {} }
+  if (S.login) { try { S.login.kill('KILL'); } catch {} S.login = null; }
   const win = deviceAuth ? null : window.open('about:blank', '_blank');   // opened inside the tap; iOS blocks it later
-  $('#loginOut').textContent = 'Starting sign-in…'; $('#pasteBox').hidden = deviceAuth; $('#loginMsg').textContent = '';
+  S.authUrl = null; S.loginGen = (S.loginGen || 0) + 1; const gen = S.loginGen;
+  $('#loginOut').textContent = 'Starting sign-in…'; loginUi('starting', '');
+  keepAlive();
   const pty = (S.login = await S.vm.spawn('codex', deviceAuth ? ['login', '--device-auth'] : ['login'], { cols: 400, rows: 40 }));
+  S.loginPid = pty.pid;
   const rd = pty.output.getReader(); const dec = new TextDecoder(); let text = '';
   (async () => {
     for (;;) {
@@ -251,33 +267,70 @@ async function signIn(deviceAuth) {
       const clean = text.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
       const m = /https:\/\/auth\.openai\.com\/[^\s"']+/.exec(clean);
       if (m && !S.authUrl) {
-        S.authUrl = m[0]; $('#authLink').href = m[0]; $('#authLink').hidden = false;
+        S.authUrl = m[0]; $('#authLink').href = m[0];
+        try { S.loginState = new URL(m[0]).searchParams.get('state'); } catch {}
         if (win) { try { win.location.href = m[0]; } catch {} }
+        loginUi('waiting');
+        $('#loginOut').textContent = '';
       }
       if (deviceAuth) $('#loginOut').textContent = clean.slice(-1200);
-      else if (S.authUrl) $('#loginOut').textContent = 'Finish signing in on the page that opened. It ends on an address starting with http://127.0.0.1:1455 that will not load: copy that whole address and paste it below.';
     }
-  })();
+  })().catch(() => {});
   S.authWin = win;
   pty.ended.then(async (e) => {
-    S.login = null; S.authUrl = null; $('#authLink').hidden = true; $('#pasteBox').hidden = true;
+    if (gen !== S.loginGen) return;   // a newer sign-in replaced this one
+    S.login = null; S.loginPid = null;
     await refreshLogin();
-    if (S.signedIn) { $('#loginMsg').textContent = 'Signed in.'; try { S.authWin && S.authWin.close(); } catch {} S.authWin = null; }
-    else if (e && e.code) $('#loginMsg').textContent = 'Sign-in ended (code ' + e.code + ').';
-  });
+    if (S.signedIn) { loginUi('done', 'Signed in.'); try { S.authWin && S.authWin.close(); } catch {} S.authWin = null; }
+    else loginUi('expired', 'Sign-in expired or was interrupted. Tap "Sign in with ChatGPT" to try again.');
+  }).catch(() => { if (gen === S.loginGen) { S.login = null; loginUi('expired', 'Sign-in expired or was interrupted. Tap "Sign in with ChatGPT" to try again.'); } });
 }
-// The browser lands on http://127.0.0.1:1455/auth/callback?code=…&state=…, which is the guest's codex
-// login server; the page forwards it there through the SDK's vm.fetch (guest loopback over vsock).
-async function forwardCallback(raw) {
+// Is the login process still alive in the guest? (iOS may have killed the tab or the worker.)
+async function loginAlive() {
+  if (!S.login || !S.loginPid) return false;
+  try { const r = await S.vm.exec('sh', ['-c', `kill -0 ${Number(S.loginPid)} 2>/dev/null && echo up`], { timeout: 10000 }); return r.stdout.includes('up'); }
+  catch { return false; }
+}
+function parseCallback(raw) {
   const s = String(raw || '').trim();
-  const q = s.includes('?') ? s.slice(s.indexOf('?')) : s.startsWith('code=') ? '?' + s : '';
-  if (!/[?&]code=/.test(q)) { $('#loginMsg').textContent = 'That does not look like the sign-in address (it should contain code=).'; return null; }
-  const r = await S.vm.fetch('http://localhost:1455/auth/callback' + q);
-  const body = await r.text();
-  $('#loginMsg').textContent = r.ok ? 'Finishing…' : `Codex answered ${r.status}: ${body.replace(/<[^>]+>/g, ' ').trim().slice(0, 200)}`;
-  return { status: r.status, body: body.slice(0, 300) };
+  let u = null;
+  try { u = new URL(/^[a-z]+:\/\//i.test(s) ? s : 'http://localhost:1455/auth/callback' + (s.startsWith('?') ? s : '?' + s)); } catch { return null; }
+  const code = u.searchParams.get('code'), state = u.searchParams.get('state');
+  if (!code) return null;
+  return { code, state, path: (u.pathname && u.pathname !== '/' ? u.pathname : '/auth/callback') + u.search };
 }
-window.pwaCodex.forwardCallback = forwardCallback;
+async function forwardCallback(raw) {
+  const cb = parseCallback(raw);
+  if (!cb) { $('#loginMsg').textContent = 'That is not the sign-in address. It starts with http://localhost:1455/auth/callback and contains code=.'; return null; }
+  if (!(await loginAlive())) { loginUi('expired', 'Sign-in expired (the app was closed while you were signing in). Tap "Sign in with ChatGPT" to try again.'); return { expired: true }; }
+  if (S.loginState && cb.state && cb.state !== S.loginState) $('#loginMsg').textContent = 'This address is from an older sign-in attempt; trying anyway…';
+  else $('#loginMsg').textContent = 'Finishing sign-in…';
+  let r, body;
+  try { r = await S.vm.fetch('http://127.0.0.1:1455' + cb.path); body = await r.text(); }
+  catch (e) { $('#loginMsg').textContent = 'Could not reach the sign-in helper in Linux: ' + (e && e.message || e); return { error: String(e) }; }
+  const plain = body.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  for (let i = 0; i < 20 && S.login; i++) await new Promise((res) => setTimeout(res, 500));   // codex exits after a good callback
+  await refreshLogin();
+  if (S.signedIn) loginUi('done', 'Signed in.');
+  else $('#loginMsg').textContent = r.ok ? 'Codex accepted the address but is not signed in yet: ' + plain.slice(0, 200) : `Sign-in failed (${r.status}): ${plain.slice(0, 200)}`;
+  return { status: r.status, body: body.slice(0, 300), signedIn: S.signedIn };
+}
+async function pasteFromClipboard(auto) {
+  try {
+    const t = await navigator.clipboard.readText();
+    if (parseCallback(t) && /1455|auth\/callback|code=/.test(t)) { $('#paste').value = t; return forwardCallback(t); }
+    if (!auto) $('#loginMsg').textContent = 'The clipboard does not hold the sign-in address. Copy it from the black page, or paste it into the box.';
+  } catch { if (!auto) $('#loginMsg').textContent = 'Clipboard not available. Long-press the box below and choose Paste.'; }
+  return null;
+}
+// Back from the sign-in tab: check the login is still alive, then try the clipboard (works where permitted).
+document.addEventListener('visibilitychange', async () => {
+  if (document.visibilityState !== 'visible' || S.loginPhase !== 'waiting' || S.signedIn) return;
+  if (!(await loginAlive())) { await refreshLogin(); if (!S.signedIn) loginUi('expired', 'Sign-in expired while the app was in the background. Tap "Sign in with ChatGPT" to try again.'); return; }
+  $('#loginMsg').textContent = 'Welcome back. Tap "Paste sign-in address".';
+  pasteFromClipboard(true);
+});
+window.pwaCodex.forwardCallback = forwardCallback; window.pwaCodex.loginState = () => ({ phase: S.loginPhase, state: S.loginState, pid: S.loginPid, url: S.authUrl });
 
 // ---------- chat (codex exec --json, resumed by thread id) ----------
 const conv = { thread: localStorage.getItem('pwa-codex-thread') || null };
@@ -332,8 +385,9 @@ $('#signin').onclick = () => {
   }
   signIn(false).catch((e) => ($('#loginMsg').textContent = String(e.message || e)));
 };
-$('#deviceAuth').onclick = () => signIn(true).catch((e) => ($('#loginMsg').textContent = String(e.message || e)));
 $('#pasteGo').onclick = () => forwardCallback($('#paste').value).catch((e) => ($('#loginMsg').textContent = String(e.message || e)));
+$('#pasteClip').onclick = () => pasteFromClipboard(false).catch((e) => ($('#loginMsg').textContent = String(e.message || e)));
+$('#paste').addEventListener('input', () => { if (parseCallback($('#paste').value)) forwardCallback($('#paste').value); });
 $('#signout').onclick = async () => { await S.vm.exec('codex', ['logout']).catch(() => {}); await refreshLogin(); $('#signin').textContent = 'Sign in with ChatGPT'; };
 $('#limitsRefresh').onclick = () => refreshLimits();
 window.pwaCodex.appServer = appServer; window.pwaCodex.refreshLimits = refreshLimits;

@@ -3,14 +3,15 @@
 const CACHE = 'pwacodex-__BUILD__';
 const SHELL = ['./', 'index.html', 'app.js?v=__BUILD__', 'build.json?v=__BUILD__', 'manifest.webmanifest', 'icon.svg', 'icon-180.png',
   'icon-192.png', 'icon-512.png', 'vendor/fzstd.mjs', 'unkernel/web.mjs', 'unkernel/_chunks/core.mjs', 'unkernel/unkernel.wasm', 'alpine.erofs'];
-// codex.zst is never cached: it is installed once into the persistent Linux disk.
-const NO_CACHE = /\/codex\.zst$/;
+// codex.zst (86 MB) is cached after the first download, so a lost Linux disk never means a second download.
+const KEEP = 'pwacodex-blobs';   // survives deploys; keyed by the build's codex sha in the URL query
+const NO_CACHE = /^$/;
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).catch(() => {}).then(() => self.skipWaiting()));
 });
 self.addEventListener('activate', (e) => {
-  e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== CACHE).map((k) => caches.delete(k)))).then(() => self.clients.claim()));
+  e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== CACHE && k !== KEEP).map((k) => caches.delete(k)))).then(() => self.clients.claim()));
 });
 
 function isolate(res) {
@@ -44,7 +45,14 @@ async function handle(req) {
     try { const r = await fetch(req); const c = await caches.open(CACHE); c.put(req, r.clone()); return isolate(r); }
     catch { return isolate((await caches.match(req)) || (await caches.match('index.html'))); }
   }
-  if (NO_CACHE.test(url.pathname)) return isolate(await fetch(req));
+  if (/\/codex\.zst$/.test(url.pathname)) {
+    const kc = await caches.open(KEEP);
+    const hit = await kc.match(req, { ignoreSearch: false });
+    if (hit) return isolate(hit);
+    const r = await fetch(req);
+    if (r.ok && r.status === 200) { const old = await kc.keys(); await Promise.all(old.map((k) => kc.delete(k))); kc.put(req, r.clone()).catch(() => {}); }
+    return isolate(r);
+  }
   if (req.headers.has('range') && /\.erofs$/.test(url.pathname)) return isolate(await rangeFromCache(req, url));
   const hit = await caches.match(req);
   if (hit) return isolate(hit);

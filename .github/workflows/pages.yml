@@ -104,13 +104,15 @@ jobs:
           nohup node serve.mjs ../_site > serve.log 2>&1 &
           nohup npx wisp-js-server -H 127.0.0.1 -P 5001 -L WARN > wisp.log 2>&1 &
           sleep 3
-          node smoke.mjs ${{ matrix.browser }} 2>&1 | tee smoke.log
+          rc=0
+          node smoke.mjs ${{ matrix.browser }} 2>&1 | tee smoke.log || rc=$?
           if [ "${{ matrix.browser }}" = webkit ]; then node smoke.mjs webkit idb 2>&1 | tee smoke-idb.log || echo 'webkit idb variant failed (diagnostic only)'; fi
+          exit $rc
       - name: Summary
         if: always()
         working-directory: tests
         run: |
-          { echo "## ${{ matrix.browser }}"; echo '```'; grep -E '^(RESULT|FIRST|REPEAT|PASS|FAIL)' smoke.log || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          { echo "## ${{ matrix.browser }}"; echo '```'; grep -hE '^(RESULT|FIRST|REPEAT|PASS|FAIL|INFO)' smoke.log smoke-idb.log || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
