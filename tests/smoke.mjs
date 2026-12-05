@@ -382,6 +382,35 @@ try {
       await page.screenshot({ path: `ui-${bname}${variant ? '-' + variant : ''}-20-engine-picker.png` });
       await page.click('#sheetCancel');
       check('F1: chat header shows the engine chip; tapping it opens the picker', /^App Server/.test(chip) && sheetTxt.length === 4, JSON.stringify({ chip, sheetTxt }));
+      // ---- F2: slash commands in the chat input (ChatActivity.SLASH / runSlash) ----
+      await page.evaluate((id) => window.pwaCodex.open(id), apId); await page.waitForTimeout(300);
+      await page.fill('#input', '/'); await page.dispatchEvent('#input', 'input'); await page.waitForTimeout(200);
+      const all = await page.evaluate(() => window.pwaCodex.slashList());
+      await page.fill('#input', '/st'); await page.dispatchEvent('#input', 'input'); await page.waitForTimeout(200);
+      const st = await page.evaluate(() => window.pwaCodex.slashList());
+      await page.screenshot({ path: `ui-${bname}${variant ? '-' + variant : ''}-21-slash.png` });
+      check('F2: typing / lists the commands; /st filters to /status + /stop', all.includes('model') && all.includes('new') && all.includes('compact') && all.length >= 15 && st.join() === 'status,stop', JSON.stringify({ n: all.length, st }));
+      await page.click('#slash .sl[data-cmd="status"]'); await page.waitForTimeout(400);
+      let itS = await page.evaluate((id) => window.pwaCodex.items(id), apId);
+      check('F2: /status shows model, engine, account (Linux user), working dir and thread', itS.some((x) => x.c === 'info' && /Engine: App Server/.test(x.t) && /Linux user codex1/.test(x.t) && /Working dir: \/home\/codex1\/work/.test(x.t) && /Thread: [0-9a-f-]{20,}/.test(x.t)), (itS.filter((x) => x.c === 'info').pop() || {}).t);
+      await page.evaluate((id) => window.pwaCodex.slash(id, '/rename Renamed by slash'), apId);
+      const ren = (await cv(apId)).title;
+      await page.evaluate((id) => window.pwaCodex.slash(id, '/pwd'), apId);
+      await page.evaluate((id) => window.pwaCodex.slash(id, '/approvals'), apId);
+      await page.evaluate((id) => window.pwaCodex.slash(id, '/nope'), apId);
+      itS = await page.evaluate((id) => window.pwaCodex.items(id), apId);
+      const infos = itS.filter((x) => x.c === 'info').map((x) => x.t).slice(-3);
+      check('F2: /rename, /pwd, desktop-only (/approvals) and unknown commands answer locally (never sent as a prompt)', ren === 'Renamed by slash' && /^Working directory: \/home\/codex1\/work/.test(infos[0]) && /^\/approvals: /.test(infos[1]) && /^Unknown command \/nope/.test(infos[2]) && !itS.some((x) => x.c === 'user' && /^\//.test(x.t)), JSON.stringify({ ren, infos }));
+      let nC = await turnsF();
+      await page.evaluate((id) => window.pwaCodex.slash(id, '/compact'), apId);
+      const tC = await waitF(nC, 90000);
+      itS = await page.evaluate((id) => window.pwaCodex.items(id), apId);
+      console.log('INFO /compact:', JSON.stringify({ tC, tail: itS.slice(-3), methods: (await page.evaluate((id) => window.pwaCodex.live(id), apId)).conv.methods }));
+      check('F2: /compact runs thread/compact/start on the app-server (turn completes)', tC && itS.some((x) => x.c === 'info' && /Compacting conversation/.test(x.t)), JSON.stringify(itS.slice(-2)));
+      const before = (await page.evaluate(() => window.pwaCodex.convs())).length;
+      await page.evaluate((id) => window.pwaCodex.slash(id, '/new'), apId);
+      const after = await page.evaluate(() => window.pwaCodex.convs());
+      check('F2: /new opens a new chat on the same engine', after.length === before + 1 && after[after.length - 1].engine === 'appserver', JSON.stringify(after.slice(-1)));
       await page.evaluate(() => window.pwaCodex.setEngine(null, 'simple'));   // later sections start from the default
       await page.evaluate((ids) => ids.forEach((id) => window.pwaCodex.close(id)), [s0, nx]);
       await page.evaluate(() => window.pwaCodex.flushConvs());
@@ -442,8 +471,13 @@ try {
       const gReady = await page.evaluate(() => window.pwaCodex.gates());
       check('Group E: once ready, those parts are live (not greyed)', gReady.newChat === true && gReady.term === true && !gReady.waiting.some((w) => /^newChat|^termBtn/.test(w)), JSON.stringify(gReady));
       // a real PNG picked "from Photos" (CI: injected through the same code path the file input uses)
-      const png = 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFklEQVR4nGP8z8Dwn4GBgYGJAQoAAP8DBwYXwGsAAAAASUVORK5CYII=';
-      await page.evaluate((b) => window.pwaCodex.setPictureBytes(b, 1), png);
+      // a real photo-like PNG made in the page (a canvas gradient), handed to the same path as the Photos picker
+      await page.evaluate(async () => { const cv = Object.assign(document.createElement('canvas'), { width: 400, height: 300 }); const g = cv.getContext('2d');
+        const gr = g.createLinearGradient(0, 0, 400, 300); gr.addColorStop(0, '#e07a5f'); gr.addColorStop(1, '#3d405b'); g.fillStyle = gr; g.fillRect(0, 0, 400, 300);
+        g.fillStyle = '#f2cc8f'; g.beginPath(); g.arc(200, 150, 80, 0, 7); g.fill();
+        await window.pwaCodex.setPictureBlob(await new Promise((r) => cv.toBlob(r, 'image/png')), 1); });
+      const bad = await page.evaluate(() => window.pwaCodex.setPictureBytes('bm90LWFuLWltYWdl', 1).then(() => 'stored', (e) => String(e.message || e)));
+      check("Group E: a file that is not a picture is refused with a plain message", /can't be read/.test(bad), bad);
       const picFs = (await page.evaluate(() => window.pwaCodex.ash(1, 'stat -c "%a %U %s" $HOME/.pwa/avatar.jpg; head -c 3 $HOME/.pwa/avatar.jpg | od -An -tx1'))).stdout.trim();
       const picOther = (await page.evaluate(() => window.pwaCodex.ash(2, 'cat /home/codex1/.pwa/avatar.jpg >/dev/null 2>&1; echo rc=$?'))).stdout.trim();
       await page.evaluate(() => window.pwaCodex.home()); await page.waitForTimeout(400);

@@ -493,8 +493,15 @@ async function loadPic(n) {
 }
 async function loadPics() { for (const x of A.list) await loadPic(x.n); renderAccounts(); renderAccount(); }
 // downscale to 256 px (center crop) as JPEG, then write as the account user into its own home
+async function decodeImage(file) {   // createImageBitmap, else <img> (HEIC/odd files on iOS); a clear error if neither can read it
+  try { return await createImageBitmap(file); } catch {}
+  const u = URL.createObjectURL(file);
+  try { const im = new Image(); im.src = u; await im.decode(); return im; }
+  catch { throw new Error("This picture can't be read. Try another photo."); }
+  finally { setTimeout(() => URL.revokeObjectURL(u), 1000); }
+}
 async function shrinkImage(file, px = 256) {
-  const img = await createImageBitmap(file);
+  const img = await decodeImage(file);
   const side = Math.min(img.width, img.height), cv = document.createElement('canvas'); cv.width = cv.height = px;
   cv.getContext('2d').drawImage(img, (img.width - side) / 2, (img.height - side) / 2, side, side, 0, 0, px, px);
   return new Uint8Array(await (await new Promise((res) => cv.toBlob(res, 'image/jpeg', 0.85))).arrayBuffer());
@@ -1112,10 +1119,103 @@ async function send() {
   const c = C.cur; if (!c) return;
   const text = $('#input').value.trim();
   if (!text) { if (c.state === 'running') { if (C.procs.has(c.id)) stopTurn(c); else stopTui(c); } return; }   // empty + running: Send is Stop (ChatActivity.onSend)
+  if (text.startsWith('/') && !text.includes('\n')) { $('#input').value = ''; autoGrow(); renderSlash(); return runSlash(c, text); }   // ChatActivity.onSend -> runSlash
   if (c.state === 'running' || !S.signedIn) return;
   $('#input').value = ''; autoGrow();
   await dispatch(c, text);
 }
+// ---------- slash commands (ChatActivity.SLASH / updateSuggestions / runSlash) ----------
+// "y" = handled by the app on every engine; "t" = handed to the Codex TUI (Simple) or the app-server; "n" = needs the desktop TUI
+const SLASH = [
+  ['new', 'Start a new conversation', 'y'], ['resume', 'Resume a past conversation', 'y'], ['model', 'Choose the model (next turn)', 'y'],
+  ['effort', 'Choose reasoning effort (next turn)', 'y'], ['engine', 'Engine for new chats', 'y'], ['status', 'Limits, model and thread info', 'y'],
+  ['usage', 'Show usage limits', 'y'], ['compact', 'Summarize the conversation to free context', 't'], ['review', 'Review uncommitted changes (or: /review <instructions>)', 't'],
+  ['diff', 'Show git diff in the work dir', 'y'], ['init', 'Create an AGENTS.md for this project', 'y'], ['mention', 'Insert a file path (@file)', 'y'],
+  ['rename', 'Rename this conversation', 'y'], ['stop', 'Interrupt the running turn', 'y'], ['expand', 'Toggle expanded (harness) view', 'y'],
+  ['terminal', 'Open this chat in the Terminal', 'y'], ['pwd', 'Show the working directory', 'y'], ['quit', 'Close this conversation', 'y'], ['exit', 'Close this conversation', 'y'],
+  ['approvals', 'Not on mobile: turns run with full access, never ask', 'n'], ['permissions', 'Opens a picker: use the Terminal', 'n'], ['mcp', 'Opens a picker: use the Terminal', 'n'],
+  ['skills', 'Opens a picker: use the Terminal', 'n'], ['config', 'Opens a picker: use the Terminal', 'n'], ['theme', 'Opens a picker: use the Terminal', 'n'],
+];
+function renderSlash() {
+  const box = $('#slash'); if (!box) return;
+  const s = $('#input').value; box.textContent = '';
+  if (!s.startsWith('/') || /\s/.test(s)) { box.hidden = true; return; }
+  const qy = s.slice(1).toLowerCase();
+  for (const [name, desc, kind] of SLASH) {
+    if (!name.startsWith(qy)) continue;
+    const b = document.createElement('button'); b.className = 'sl' + (kind === 'n' ? ' off' : ''); b.dataset.cmd = name;
+    b.textContent = '/' + name + '   ' + desc;
+    if (kind !== 'n') b.onclick = () => { const arg = name === 'review' || name === 'rename' || name === 'mention'; $('#input').value = '/' + name + (arg ? ' ' : ''); autoGrow(); renderSlash(); $('#input').focus(); if (!arg) send(); };
+    box.appendChild(b);
+  }
+  box.hidden = !box.children.length;
+}
+function info(c, msg) { addItem(c, 'info', msg); }
+async function runSlash(c, line) {
+  const cmd = line.slice(1).split(/\s+/, 1)[0].toLowerCase(), arg = line.includes(' ') ? line.slice(line.indexOf(' ') + 1).trim() : '';
+  const e = engineOf(c);
+  const toCodex = async (text) => {   // Codex's own command: into the TUI (Simple), or a turn on the app-server / exec
+    if (e === 'simple' && useTui(c) && (await tuiAlive(c).catch(() => false))) { await pasteTui(c, text); info(c, 'Sent ' + text + ' to Codex.'); return true; }
+    return false;
+  };
+  switch (cmd) {
+    case 'new': { const id = newChat(); if (id) { const n = C.list.find((x) => x.id === id); if (n) { n.engine = e === 'full' ? 'simple' : e; saveConvs(); renderChatState(); } } return; }
+    case 'resume': C.cur = null; show('home'); return;
+    case 'model': return pickModel();
+    case 'effort': return pickEffort();
+    case 'engine': return pickEngine();
+    case 'status': case 'usage': {
+      const t = tstate(c), u = S.limits && S.limits.snap;
+      const lim = [fmtWindow(u && u.primary, '5-hour'), fmtWindow(u && u.secondary, 'Weekly')].filter(Boolean).map((w) => `${w.name} ${w.used}% used${w.reset ? ' (' + w.reset + ')' : ''}`).join(' · ');
+      const lines = cmd === 'usage' ? ['Limits: ' + (lim || (S.signedIn ? 'not reported yet (tap Refresh on home)' : 'sign in to see limits'))]
+        : ['Model: ' + (c.model || 'default'), 'Effort: ' + (c.effort || 'default'), 'Engine: ' + ENGINE_TAG[e] + (c.live ? ' (live)' : ''), 'Approvals: never (full access)',
+          'Account: ' + ((S.account && (S.account.email || S.account.name)) || 'codex' + A.cur) + ' · Linux user codex' + A.cur, 'Working dir: ' + W(),
+          'Thread: ' + (c.sessionId || '(not started)'), c.tokens ? 'Tokens: ' + Number(c.tokens).toLocaleString('en-US') : '', 'Limits: ' + (lim || 'not reported yet')].filter(Boolean);
+      if (cmd === 'usage' && S.signedIn) refreshLimits();
+      void t; info(c, lines.join('\n')); return;
+    }
+    case 'compact':
+      if (liveOn(c)) { await L.rpc.call('thread/compact/start', { threadId: c.sessionId }).then(() => info(c, 'Compacting conversation…'), (er) => addItem(c, 'error', String(er.message || er))); return; }
+      if (await toCodex('/compact')) return;
+      info(c, '/compact needs Simple or App Server (this chat: ' + ENGINE_TAG[e] + ').'); return;
+    case 'review':
+      if (await toCodex(arg ? '/review ' + arg : '/review')) return;
+      if (!S.signedIn) return info(c, 'Sign in first.');
+      return dispatch(c, arg || 'Review the uncommitted changes in this repository (git status / git diff) and list concrete problems, most important first.');
+    case 'diff': {
+      const r = await sh('cd "' + W() + '" 2>/dev/null; git status --short 2>&1 | head -60; echo; git diff 2>&1 | head -c 20000', { timeout: 60000 }).catch((er) => ({ stdout: String(er) }));
+      addItem(c, 'harness', r.stdout.trim() || '(no changes)', '$ git diff'); return;
+    }
+    case 'init':
+      if (await toCodex('/init')) return;
+      if (!S.signedIn) return info(c, 'Sign in first.');
+      return dispatch(c, 'Generate a file named AGENTS.md that serves as a contributor guide for this repository. Inspect the project first (structure, build/test commands, coding style, conventions) and keep it concise.');
+    case 'mention': {
+      const r = await sh('cd "' + W() + '" 2>/dev/null && find . -type f -not -path "*/.git/*" | head -200 | sed "s#^\\./##"', { timeout: 30000 }).catch(() => ({ stdout: '' }));
+      const files = r.stdout.split('\n').filter(Boolean).filter((f) => !arg || f.includes(arg)).slice(0, 40);
+      if (!files.length) return info(c, 'No files in ' + W() + (arg ? ' matching ' + arg : '') + '.');
+      return sheet('Insert a file', files, (i) => { $('#input').value = ($('#input').value + ' @' + files[i] + ' ').trimStart(); autoGrow(); renderGates(); $('#input').focus(); });
+    }
+    case 'rename':
+      if (!arg) { $('#input').value = '/rename '; autoGrow(); $('#input').focus(); return; }
+      c.title = oneLine(arg, 50); saveConvs(0); renderChatState(); renderHome();
+      if (liveOn(c)) L.rpc.call('thread/name/set', { threadId: c.sessionId, name: arg }).catch(() => {});
+      return info(c, 'Renamed to “' + c.title + '”.');
+    case 'stop': if (c.state === 'running') { if (C.procs.has(c.id)) stopTurn(c); else stopTui(c); } else info(c, 'Nothing is running.'); return;
+    case 'expand': c.collapsed = !c.collapsed; saveConvs(); renderChatState(); return;
+    case 'terminal': return openTerminal(isTui(c) ? 'c' + c.id : 'main');
+    case 'pwd': return info(c, 'Working directory: ' + W());
+    case 'quit': case 'exit': return closeConv(c);
+    default: {
+      const k = SLASH.find((x) => x[0] === cmd);
+      if (k && k[2] === 'n') return info(c, '/' + cmd + ': ' + k[1] + '.');
+      if (await toCodex(line)) return;   // any other Codex command reaches the real TUI on Simple
+      return info(c, 'Unknown command /' + cmd + '. Type / to see the list.');
+    }
+  }
+}
+window.pwaCodex.slash = (id, line) => { const c = C.list.find((x) => x.id === id); return c ? runSlash(c, line) : null; };
+window.pwaCodex.slashList = () => [...document.querySelectorAll('#slash .sl')].map((b) => b.dataset.cmd);
 // One turn = one `codex exec --json` process; a chat with a session id continues it with `codex exec resume <id>`.
 async function runTurn(c, text) {
   await loadItems(c);
@@ -1857,7 +1957,7 @@ window.pwaCodex.appServer = appServer; window.pwaCodex.diag = () => JSON.parse(J
 window.pwaCodex.refreshLogin = () => refreshLogin();
 window.pwaCodex.addItem = (id, cls, text, head) => { const c = C.list.find((x) => x.id === id); if (c) addItem(c, cls, text, head); };
 $('#send').onclick = send;
-$('#input').addEventListener('input', () => { autoGrow(); renderGates(); });
+$('#input').addEventListener('input', () => { autoGrow(); renderGates(); renderSlash(); });
 $('#input').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !('ontouchstart' in window)) { e.preventDefault(); send(); } });
 $('#newChat').onclick = () => newChat();
 $('#homeBack').onclick = () => show('welcome');
@@ -1871,10 +1971,11 @@ $('#effortChip').onclick = () => pickEffort();
 $('#expand').onclick = () => { const c = C.cur; if (!c) return; c.collapsed = !c.collapsed; saveConvs(); renderChatState(); };
 $('#gear').onclick = () => sheet('Settings', ['Profile picture', 'Run diagnostics', 'Share diagnostics', 'Sign out'], (i) => [pickPicture, toggleDiag, shareDiag, signOut][i]());
 $('#homePic').onclick = () => pickPicture();
-$('#picFile').addEventListener('change', async (e) => { const f = e.target.files && e.target.files[0]; e.target.value = ''; if (f) { try { await setPicture(f); } catch (err) { S.diag.picError = String(err && err.message || err); } } });
+$('#picFile').addEventListener('change', async (e) => { const f = e.target.files && e.target.files[0]; e.target.value = ''; if (f) { try { await setPicture(f); } catch (err) { S.diag.picError = String(err && err.message || err); sheet(S.diag.picError, ['OK'], () => {}); } } });
 $('#diagShare').onclick = () => shareDiag();
 window.pwaCodex.diagText = () => diagText(); window.pwaCodex.redact = (t) => redact(t);
 window.pwaCodex.setPictureBytes = async (b64, n) => setPicture(new Blob([Uint8Array.from(atob(b64), (c) => c.charCodeAt(0))], { type: 'image/png' }), n || A.cur);
+window.pwaCodex.setPictureBlob = (blob, n) => setPicture(blob, n || A.cur);
 window.pwaCodex.shareDiag = () => shareDiag(); window.pwaCodex.lastShare = () => S.lastShare;
 // Diagnostics.redact (Diagnostics.java:26-29) plus JSON token fields, JWTs, Authorization headers, emails, account ids, code/state params
 const SECRET_RE = /(?:"(?:access_token|refresh_token|id_token|api_key|OPENAI_API_KEY|token|secret|password|account_id|accountId|userId|user_id|email)"\s*:\s*"[^"]*")|(?:(?:token|secret|key|bearer|authorization|password|cookie|session)[ \t]*[=:][ \t]*\S+)|(?:bearer\s+[A-Za-z0-9._~+\/=-]{8,})|(?:ey[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+\.?[A-Za-z0-9_-]*)|(?:s[k]-[A-Za-z0-9_-]{6,})|(?:[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})|(?:\b(?:code|state|code_challenge|code_verifier)=[^&\s"']+)/gi;

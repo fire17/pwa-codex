@@ -168,6 +168,9 @@
   #msgs:not(.expanded) .it.harness { display:none; }                                               /* :384 (⊖ collapses; shown by default) */
   .it.error .ed { margin-top:4px; }                                                                 /* error details: tap to open */
   #statusLine { font-size:12px; color:var(--dim); padding:2px 16px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-height:20px; } /* :208-211 */
+  #slash { max-height:40vh; overflow:auto; margin:0 10px; background:var(--card); border-radius:14px; }   /* ChatActivity suggestions */
+  #slash .sl { display:block; width:100%; text-align:left; padding:9px 14px; font-size:14px; color:var(--fg); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  #slash .sl.off { color:var(--dim); }
   #composer { display:flex; align-items:flex-end; gap:8px; padding:6px 10px 10px; }               /* :227, 245 */
   #input { flex:1; min-width:0; font:inherit; font-size:16px; color:var(--fg); background:var(--input); border:0; border-radius:22px; padding:10px 16px; resize:none; outline:none; max-height:9.5em; line-height:1.35; } /* :232-236 */
   #input::placeholder { color:var(--dim); }
@@ -294,6 +297,7 @@
   <div id="msgs"></div>
   <div id="statusLine"></div><div id="liveWhy" class="why"></div>
   <div id="chatGate"></div>
+  <div id="slash" hidden></div>
   <div id="composer"><textarea id="input" placeholder="Ask Codex…" rows="1"></textarea><button class="pill white" id="send" disabled>Send</button></div>
 </section>
 
