@@ -42,6 +42,11 @@
   #chatGate { color:var(--dim); font-size:13px; text-align:center; }
   input[type=text] { width:100%; font:inherit; color:var(--fg); background:#0f141b; border:1px solid var(--line); border-radius:10px; padding:8px 10px; }
   #loginOut { white-space:pre-wrap; font-size:14px; color:var(--dim); margin:8px 0; overflow-wrap:anywhere; }
+  button.big { width:100%; padding:13px; font-size:17px; border-radius:12px; } button.link { background:none; border:none; color:var(--acc); padding:4px 0; font-size:14px; }
+  #loginStatus { font-size:13px; color:var(--dim); margin-bottom:8px; } #loginStatus:empty { display:none; }
+  #loginStatus[data-phase=done] { color:var(--acc); font-weight:600; } #loginStatus[data-phase=expired] { color:var(--err); }
+  #loginIntro h3 { margin:2px 0 6px; font-size:18px; } #loginIntro p { margin:0 0 10px; color:var(--fg); }
+  .howto { width:100%; max-width:360px; display:block; margin:6px auto 4px; } .hint { font-size:13px; color:var(--dim); margin-top:8px; }
   #loginSteps { margin:10px 0 0; padding-left:20px; font-size:14px; color:var(--fg); } #loginSteps li { margin:4px 0; }
   code { font:12px ui-monospace,Menlo,monospace; color:var(--dim); }
   #loginMsg { font-size:13px; color:var(--dim); overflow-wrap:anywhere; }
@@ -65,18 +70,33 @@
   <section class="card" id="nojspi" hidden><b>This needs iOS 27 or newer.</b><br>PWA Codex runs real Linux in the page, which needs
     WebAssembly JSPI: Safari 27 / iOS 27+, Chrome or Edge 137+, or Firefox 153+.</section>
   <section class="card" id="signinCard">
-    <button class="primary" id="signin" disabled>Sign in with ChatGPT</button>
-    <div id="loginOut"></div>
-    <ol id="loginSteps" hidden>
-      <li>Sign in on the ChatGPT page that opened.</li>
-      <li>You will land on a <b>black page</b> (address starts with <code>localhost:1455</code>). That is expected.</li>
-      <li>Long-press the address bar, tap <b>Copy</b>, come back here and tap <b>Paste sign-in address</b>.</li>
-    </ol>
-    <a id="authLink" target="_blank" rel="noopener" hidden>Open the sign-in page again</a>
-    <div id="pasteBox" hidden>
-      <div class="row"><button class="primary" id="pasteClip">Paste sign-in address</button></div>
-      <div class="row"><input type="text" id="paste" placeholder="or paste http://localhost:1455/auth/callback?code=… here" autocomplete="off" autocapitalize="off" spellcheck="false"><button id="pasteGo">Continue</button></div>
+    <div id="loginStatus"></div>
+    <button class="primary big" id="signin" disabled>Sign in with ChatGPT</button>
+    <div id="loginIntro" hidden>
+      <h3>Sign in with ChatGPT</h3>
+      <p>You'll sign in on ChatGPT. Afterwards a page that <b>won't load</b> (127.0.0.1) appears — that's expected.
+        Copy its address and come back here.</p>
+      <svg class="howto" viewBox="0 0 300 120" role="img" aria-label="Long-press the address bar, then tap Copy">
+        <rect x="8" y="8" width="284" height="104" rx="14" fill="#0f141b" stroke="#232c38"/>
+        <rect x="24" y="22" width="252" height="28" rx="9" fill="#1c2430"/>
+        <text x="40" y="41" fill="#8a97a8" font-size="12" font-family="-apple-system,sans-serif">🔒 127.0.0.1:1455/auth/callback?code=…</text>
+        <circle cx="150" cy="36" r="13" fill="#10a37f" opacity=".35"><animate attributeName="r" values="9;16;9" dur="1.6s" repeatCount="indefinite"/></circle>
+        <rect x="104" y="58" width="92" height="30" rx="8" fill="#2a3442"/>
+        <text x="150" y="78" fill="#e8edf3" font-size="13" text-anchor="middle" font-family="-apple-system,sans-serif">Copy</text>
+        <text x="150" y="104" fill="#8a97a8" font-size="11" text-anchor="middle" font-family="-apple-system,sans-serif">1. long-press the address bar · 2. Copy · 3. come back</text>
+      </svg>
+      <div class="row"><button class="primary big" id="introGo">Continue to ChatGPT</button></div>
+      <div class="row"><button id="introCancel">Not now</button></div>
     </div>
+    <div id="finishBox" hidden>
+      <button class="primary big" id="finish">Finish sign-in</button>
+      <div class="hint">Copied the address of the page that wouldn't load? Tap Finish sign-in.</div>
+      <div class="row"><a id="authLink" target="_blank" rel="noopener" hidden>Open ChatGPT sign-in again</a><button id="manualToggle" class="link">Paste it myself</button></div>
+    </div>
+    <div id="pasteBox" hidden>
+      <div class="row"><input type="text" id="paste" placeholder="http://localhost:1455/auth/callback?code=…" autocomplete="off" autocapitalize="off" spellcheck="false"><button id="pasteGo">Continue</button></div>
+    </div>
+    <div id="loginOut"></div>
     <div id="loginMsg"></div>
   </section>
   <section class="card" id="limits" hidden><div class="row" style="margin:0 0 6px;justify-content:space-between"><b>Usage limits</b><button id="limitsRefresh">Refresh</button></div><div id="limitsBody"></div></section>

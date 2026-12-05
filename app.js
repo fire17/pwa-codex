@@ -26,7 +26,7 @@ function renderGates() {
 function diag() {
   const d = S.diag;
   $('#diag').textContent = [`build ${BUILD}`, d.ram && `RAM ${d.ram} MiB`, d.disk && `disk ${d.disk}`, `COI ${self.crossOriginIsolated ? 'on' : 'off'}`,
-    d.relay && `net ${d.relay}`, d.boot && `boot ${d.boot} ms`].filter(Boolean).join(' · ');
+    d.relay && `net ${d.relay}`, d.boot && `boot ${d.boot} ms`, d.codexInstallMs && `codex ${d.codexFrom} ${(d.codexInstallMs / 1000).toFixed(1)} s`].filter(Boolean).join(' · ');
 }
 const log = (m) => { const p = $('#console'); p.textContent = (p.textContent + m).slice(-40000); };
 
@@ -131,14 +131,22 @@ async function boot() {
 window.pwaCodex = { sh: (cmd, o) => sh(cmd, o), get vm() { return S.vm; } };
 function sh(cmd, o = {}) { return S.vm.exec('sh', ['-c', cmd], { timeout: 60000, ...o }); }
 
-// ---------- codex: streamed once from this origin into the persistent disk ----------
+// ---------- codex: streamed from this origin (then from the SW cache) into the persistent disk ----------
+// The marker file is never trusted alone: a boot checks the binary's size AND that it runs --version.
+// The marker is written last, after sync and a re-read of the binary's hash.
+async function codexInstalled() {
+  const r = await sh(`f=/usr/local/bin/codex; [ -x $f ] && [ "$(stat -c %s $f)" = "${Number(B.codexRawBytes) || 0}" ] && grep -qx "${B.codexRawSha256}" /usr/local/lib/codex.sha256 2>/dev/null && $f --version`, { user: 'root', timeout: 60000 }).catch(() => ({ exitCode: 1, stdout: '' }));
+  return r.exitCode === 0 && /codex-cli/.test(r.stdout);
+}
 async function ensureCodex() {
   step('codex', 'run', 'checking…');
   const want = B.codexRawSha256;
-  const have = await sh('cat /usr/local/lib/codex.sha256 2>/dev/null; test -x /usr/local/bin/codex && echo X', { user: 'root' });
-  if (want && have.stdout.includes(want) && have.stdout.includes('X')) { S.codexSource = 'disk'; return codexReady(); }
+  if (want && await codexInstalled()) { S.codexSource = 'disk'; return codexReady(); }
+  await sh('rm -f /usr/local/lib/codex.sha256 /usr/local/bin/codex.part', { user: 'root' }).catch(() => {});
   S.codexSource = 'download';
   try { const kc = await caches.open('pwacodex-blobs'); if (await kc.match(new URL('codex.zst?sha=' + want, location.href).href)) S.codexSource = 'cache'; } catch {}
+  const verb = S.codexSource === 'cache' ? 'installing' : 'downloading';
+  const t0 = performance.now();
   const total = B.codexZstBytes || 0;
   const sub = await S.vm.spawn('sh', ['-c', 'mkdir -p /usr/local/lib && cat > /usr/local/bin/codex.part'], { pty: false, user: 'root' });
   sub.stdout.cancel(); sub.stderr.cancel();
@@ -152,20 +160,27 @@ async function ensureCodex() {
     const { done, value } = await reader.read();
     if (done) { dec.push(new Uint8Array(0), true); } else { got += value.length; dec.push(value); }
     for (const c of out.splice(0)) await w.write(c);
-    step('codex', 'run', `downloading ${(got / 1048576).toFixed(0)}${total ? ' / ' + (total / 1048576).toFixed(0) : ''} MB`);
+    step('codex', 'run', `${verb} ${(got / 1048576).toFixed(0)}${total ? ' / ' + (total / 1048576).toFixed(0) : ''} MB`);
     if (done) break;
   }
   await w.close(); await sub.ended;
   step('codex', 'run', 'verifying…');
-  const v = await sh(`cd /usr/local/bin && sum=$(sha256sum codex.part | cut -d' ' -f1) && [ "$sum" = "${want}" ] && chmod 755 codex.part && mv codex.part codex && echo $sum > /usr/local/lib/codex.sha256 && sync && echo OK || { echo "BAD $sum"; rm -f codex.part; }`, { user: 'root', timeout: 300000 });
+  const v = await sh(`cd /usr/local/bin && sum=$(sha256sum codex.part | cut -d' ' -f1) && [ "$sum" = "${want}" ] && chmod 755 codex.part && mv codex.part codex && sync && ` +
+    `[ "$(sha256sum codex | cut -d' ' -f1)" = "${want}" ] && echo "${want}" > /usr/local/lib/codex.sha256 && sync && echo OK || { echo "BAD $sum"; rm -f codex.part; }`, { user: 'root', timeout: 300000 });
   if (!v.stdout.includes('OK')) { step('codex', 'fail', 'checksum failed'); throw new Error('codex checksum ' + v.stdout); }
-  try { await S.vm.sync({ timeout: 60000 }); } catch {}
+  await syncDisk();
+  S.diag.codexInstallMs = Math.round(performance.now() - t0); S.diag.codexFrom = S.codexSource;
   return codexReady();
 }
+async function syncDisk() { try { await S.vm.sync({ timeout: 60000 }); } catch {} }
+// Flush the data disk whenever iOS may suspend or kill the tab.
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden' && S.vm) syncDisk(); });
+addEventListener('pagehide', () => { if (S.vm) syncDisk(); });
 async function codexReady() {
   const r = await S.vm.exec('codex', ['--version']);
   S.codexVersion = r.stdout.trim();
-  step('codex', r.exitCode === 0 ? 'ok' : 'fail', S.codexVersion + (S.codexSource === 'disk' ? ' (saved)' : ''));
+  step('codex', r.exitCode === 0 ? 'ok' : 'fail', S.codexVersion + (S.codexSource === 'disk' ? ' (saved)' : S.codexSource === 'cache' ? ' (from cache)' : ''));
+  diag();
 }
 
 // ---------- sign in with ChatGPT ----------
@@ -243,17 +258,27 @@ function notify(title, body) {
 // the phone: nothing listens on the phone's own 127.0.0.1). The user copies that address; the page forwards
 // the exact path + query to the SAME `codex login` process inside Linux (its PKCE verifier and state live
 // there) through vm.fetch (guest loopback over vsock). The process is never restarted between tab and paste.
+// Phases: idle → intro (explainer) → starting → waiting (on ChatGPT) → back (Finish sign-in) → completing → done | expired
+const LOGIN_STATUS = { starting: 'Starting sign-in…', waiting: 'Waiting for you to sign in on ChatGPT…', back: 'Back from ChatGPT? Tap Finish sign-in.',
+  completing: 'Completing sign-in…', done: 'Signed in ✓', expired: 'Sign-in expired — tap to restart' };
 function loginUi(phase, msg) {
   S.loginPhase = phase;
-  $('#loginSteps').hidden = phase !== 'waiting';
-  $('#pasteBox').hidden = phase !== 'waiting';
-  $('#authLink').hidden = !(phase === 'waiting' && S.authUrl);
-  $('#signin').textContent = phase === 'waiting' ? 'Restart sign-in' : (S.askedNotify || !('Notification' in window) || Notification.permission !== 'default') ? 'Sign in with ChatGPT' : 'Sign in with ChatGPT';
+  $('#loginIntro').hidden = phase !== 'intro';
+  $('#signin').hidden = phase === 'intro';
+  $('#finishBox').hidden = !['waiting', 'back', 'completing'].includes(phase);
+  $('#finish').disabled = phase === 'completing';
+  $('#pasteBox').hidden = !S.showManual || !['waiting', 'back'].includes(phase);
+  $('#authLink').hidden = !(['waiting', 'back'].includes(phase) && S.authUrl);
+  $('#signin').textContent = phase === 'expired' ? 'Sign-in expired — tap to restart' : ['waiting', 'back', 'completing'].includes(phase) ? 'Start over' : 'Sign in with ChatGPT';
+  $('#signin').className = ['waiting', 'back', 'completing'].includes(phase) ? '' : 'primary';
+  $('#loginStatus').textContent = LOGIN_STATUS[phase] || '';
+  $('#loginStatus').dataset.phase = phase;
   if (msg !== undefined) $('#loginMsg').textContent = msg;
 }
 async function signIn(deviceAuth) {
   if (S.login) { try { S.login.kill('KILL'); } catch {} S.login = null; }
-  const win = deviceAuth ? null : window.open('about:blank', '_blank');   // opened inside the tap; iOS blocks it later
+  const win = deviceAuth ? null : window.open('about:blank', '_blank');
+  S.showManual = false;   // opened inside the tap; iOS blocks it later
   S.authUrl = null; S.loginGen = (S.loginGen || 0) + 1; const gen = S.loginGen;
   $('#loginOut').textContent = 'Starting sign-in…'; loginUi('starting', '');
   keepAlive();
@@ -278,12 +303,12 @@ async function signIn(deviceAuth) {
   })().catch(() => {});
   S.authWin = win;
   pty.ended.then(async (e) => {
-    if (gen !== S.loginGen) return;   // a newer sign-in replaced this one
+    if (gen !== S.loginGen || S.forwarding) { S.login = null; S.loginPid = null; return; }   // replaced, or forwardCallback reports
     S.login = null; S.loginPid = null;
     await refreshLogin();
-    if (S.signedIn) { loginUi('done', 'Signed in.'); try { S.authWin && S.authWin.close(); } catch {} S.authWin = null; }
-    else loginUi('expired', 'Sign-in expired or was interrupted. Tap "Sign in with ChatGPT" to try again.');
-  }).catch(() => { if (gen === S.loginGen) { S.login = null; loginUi('expired', 'Sign-in expired or was interrupted. Tap "Sign in with ChatGPT" to try again.'); } });
+    if (S.signedIn) { syncDisk(); loginUi('done', ''); try { S.authWin && S.authWin.close(); } catch {} S.authWin = null; }
+    else loginUi('expired', 'The sign-in helper stopped before it finished.');
+  }).catch(() => { if (gen === S.loginGen) { S.login = null; loginUi('expired', 'The sign-in helper stopped before it finished.'); } });
 }
 // Is the login process still alive in the guest? (iOS may have killed the tab or the worker.)
 async function loginAlive() {
@@ -302,35 +327,42 @@ function parseCallback(raw) {
 async function forwardCallback(raw) {
   const cb = parseCallback(raw);
   if (!cb) { $('#loginMsg').textContent = 'That is not the sign-in address. It starts with http://localhost:1455/auth/callback and contains code=.'; return null; }
-  if (!(await loginAlive())) { loginUi('expired', 'Sign-in expired (the app was closed while you were signing in). Tap "Sign in with ChatGPT" to try again.'); return { expired: true }; }
-  if (S.loginState && cb.state && cb.state !== S.loginState) $('#loginMsg').textContent = 'This address is from an older sign-in attempt; trying anyway…';
-  else $('#loginMsg').textContent = 'Finishing sign-in…';
+  if (!(await loginAlive())) { loginUi('expired', 'The app was closed while you were signing in.'); return { expired: true }; }
+  loginUi('completing', S.loginState && cb.state && cb.state !== S.loginState ? 'This address is from an older sign-in attempt; trying anyway…' : '');
   let r, body;
+  S.forwarding = true;
   try { r = await S.vm.fetch('http://127.0.0.1:1455' + cb.path); body = await r.text(); }
-  catch (e) { $('#loginMsg').textContent = 'Could not reach the sign-in helper in Linux: ' + (e && e.message || e); return { error: String(e) }; }
+  catch (e) { S.forwarding = false; loginUi('back', 'Could not reach the sign-in helper in Linux: ' + (e && e.message || e)); return { error: String(e) }; }
+  S.lastForward = { status: r.status, body: body.slice(0, 400) };
   const plain = body.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
-  for (let i = 0; i < 20 && S.login; i++) await new Promise((res) => setTimeout(res, 500));   // codex exits after a good callback
+  for (let i = 0; i < 20 && S.login; i++) await new Promise((res) => setTimeout(res, 500));   // codex exits after a callback
+  S.forwarding = false;
   await refreshLogin();
-  if (S.signedIn) loginUi('done', 'Signed in.');
-  else $('#loginMsg').textContent = r.ok ? 'Codex accepted the address but is not signed in yet: ' + plain.slice(0, 200) : `Sign-in failed (${r.status}): ${plain.slice(0, 200)}`;
+  if (S.signedIn) loginUi('done', '');
+  else if (!S.login) loginUi('expired', `Sign-in failed (${r.status}): ${plain.slice(0, 200)}`);
+  else loginUi('back', r.ok ? 'Codex accepted the address but is not signed in yet: ' + plain.slice(0, 200) : `Sign-in failed (${r.status}): ${plain.slice(0, 200)}`);
   return { status: r.status, body: body.slice(0, 300), signedIn: S.signedIn };
 }
-async function pasteFromClipboard(auto) {
-  try {
-    const t = await navigator.clipboard.readText();
-    if (parseCallback(t) && /1455|auth\/callback|code=/.test(t)) { $('#paste').value = t; return forwardCallback(t); }
-    if (!auto) $('#loginMsg').textContent = 'The clipboard does not hold the sign-in address. Copy it from the black page, or paste it into the box.';
-  } catch { if (!auto) $('#loginMsg').textContent = 'Clipboard not available. Long-press the box below and choose Paste.'; }
+async function pasteFromClipboard() {
+  let t = '';
+  try { t = await navigator.clipboard.readText(); }
+  catch { S.showManual = true; loginUi(S.loginPhase, 'This browser did not let the app read the clipboard. Paste the address into the box below.'); return null; }
+  if (parseCallback(t) && /(localhost|127\.0\.0\.1)(:1455)?\/auth\/callback/.test(t)) { $('#paste').value = t; return forwardCallback(t); }
+  S.showManual = true;
+  loginUi(S.loginPhase, t ? 'The copied text is not the sign-in address. On the page that would not load, long-press the address bar, tap Copy, and try again — or paste it below.'
+    : 'The clipboard is empty. On the page that would not load, long-press the address bar, tap Copy, and try again — or paste it below.');
   return null;
 }
-// Back from the sign-in tab: check the login is still alive, then try the clipboard (works where permitted).
-document.addEventListener('visibilitychange', async () => {
-  if (document.visibilityState !== 'visible' || S.loginPhase !== 'waiting' || S.signedIn) return;
-  if (!(await loginAlive())) { await refreshLogin(); if (!S.signedIn) loginUi('expired', 'Sign-in expired while the app was in the background. Tap "Sign in with ChatGPT" to try again.'); return; }
-  $('#loginMsg').textContent = 'Welcome back. Tap "Paste sign-in address".';
-  pasteFromClipboard(true);
-});
-window.pwaCodex.forwardCallback = forwardCallback; window.pwaCodex.loginState = () => ({ phase: S.loginPhase, state: S.loginState, pid: S.loginPid, url: S.authUrl });
+// Back from the sign-in tab: confirm the login process is alive, then show the big Finish button.
+async function onReturn() {
+  if (document.visibilityState !== 'visible' || !['waiting', 'back'].includes(S.loginPhase) || S.signedIn) return;
+  if (!(await loginAlive())) { await refreshLogin(); if (!S.signedIn) loginUi('expired', 'The app was closed while you were signing in.'); return; }
+  loginUi('back', '');
+}
+document.addEventListener('visibilitychange', onReturn);
+addEventListener('focus', onReturn);
+
+window.pwaCodex.forwardCallback = forwardCallback; window.pwaCodex.loginState = () => ({ phase: S.loginPhase, state: S.loginState, pid: S.loginPid, url: S.authUrl, lastForward: S.lastForward });
 
 // ---------- chat (codex exec --json, resumed by thread id) ----------
 const conv = { thread: localStorage.getItem('pwa-codex-thread') || null };
@@ -376,19 +408,19 @@ function onEvent(line, thinking) {
 }
 
 // ---------- wiring ----------
-// Two taps on iOS: window.open must run synchronously inside a tap, and the notification prompt is async.
-$('#signin').onclick = () => {
-  if ('Notification' in window && Notification.permission === 'default' && !S.askedNotify) {
-    S.askedNotify = true;
-    askNotify().finally(() => { $('#signin').textContent = 'Continue to ChatGPT'; $('#loginMsg').textContent = 'Now tap "Continue to ChatGPT".'; });
-    return;
-  }
-  signIn(false).catch((e) => ($('#loginMsg').textContent = String(e.message || e)));
+// "Sign in with ChatGPT" shows the explainer; "Continue to ChatGPT" (a tap, so window.open is allowed)
+// asks for notifications without waiting and starts `codex login`.
+$('#signin').onclick = () => { S.showManual = false; if (S.login) { try { S.login.kill('KILL'); } catch {} S.login = null; } loginUi('intro', ''); };
+$('#introGo').onclick = () => {
+  try { if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission().catch(() => {}); } catch {}
+  signIn(false).catch((e) => loginUi('expired', String(e.message || e)));
 };
+$('#introCancel').onclick = () => loginUi('idle', '');
+$('#finish').onclick = () => pasteFromClipboard().catch((e) => loginUi('back', String(e.message || e)));
+$('#manualToggle').onclick = () => { S.showManual = true; loginUi(S.loginPhase); };
 $('#pasteGo').onclick = () => forwardCallback($('#paste').value).catch((e) => ($('#loginMsg').textContent = String(e.message || e)));
-$('#pasteClip').onclick = () => pasteFromClipboard(false).catch((e) => ($('#loginMsg').textContent = String(e.message || e)));
 $('#paste').addEventListener('input', () => { if (parseCallback($('#paste').value)) forwardCallback($('#paste').value); });
-$('#signout').onclick = async () => { await S.vm.exec('codex', ['logout']).catch(() => {}); await refreshLogin(); $('#signin').textContent = 'Sign in with ChatGPT'; };
+$('#signout').onclick = async () => { await S.vm.exec('codex', ['logout']).catch(() => {}); await refreshLogin(); loginUi('idle', ''); };
 $('#limitsRefresh').onclick = () => refreshLimits();
 window.pwaCodex.appServer = appServer; window.pwaCodex.refreshLimits = refreshLimits;
 $('#send').onclick = send;

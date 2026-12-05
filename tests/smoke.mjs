@@ -58,26 +58,44 @@ try {
 
     // ---- login through the real UI: tap Sign in, take the state from the printed URL, paste a fake callback ----
     await page.evaluate(() => { try { Object.defineProperty(Notification, 'permission', { get: () => 'denied' }); } catch {} });
-    const popupP = page.context().waitForEvent('page', { timeout: 30000 }).catch(() => null);
     await page.click('#signin');
+    const introShown = await page.isVisible('#introGo');
+    const popupP = page.context().waitForEvent('page', { timeout: 30000 }).catch(() => null);
+    await page.click('#introGo');
     const popup = await popupP;
     let ls = null;
     for (let i = 0; i < 60; i++) { ls = await page.evaluate(() => window.pwaCodex.loginState()); if (ls && ls.phase === 'waiting' && ls.state) break; await page.waitForTimeout(1000); }
     const au = ls && ls.url ? new URL(ls.url) : null;
-    out.login = { phase: ls && ls.phase, redirect: au && au.searchParams.get('redirect_uri'), popup: !!popup, stepsShown: await page.isVisible('#loginSteps'), pasteShown: await page.isVisible('#pasteClip') };
-    check('sign-in tab opened + paste step shown', out.login.phase === 'waiting' && out.login.stepsShown && out.login.pasteShown, JSON.stringify(out.login));
+    out.login = { phase: ls && ls.phase, redirect: au && au.searchParams.get('redirect_uri'), popup: !!popup, introShown, finishShown: await page.isVisible('#finish'), status: await page.textContent('#loginStatus') };
+    check('explainer shown, then sign-in tab opened + Finish button shown', out.login.introShown && out.login.phase === 'waiting' && out.login.finishShown, JSON.stringify(out.login));
     check('login redirect is localhost:1455', /^http:\/\/(127\.0\.0\.1|localhost):1455\/auth\/callback$/.test(out.login.redirect || ''), out.login.redirect);
     if (popup) await popup.close().catch(() => {});
     const fake = `http://localhost:1455/auth/callback?code=dummy-code-not-real&state=${encodeURIComponent(ls && ls.state || '')}`;
-    await page.fill('#paste', fake);   // the input handler forwards it, like the Paste button does
+    let via = 'clipboard';
+    try {
+      if (bname === 'chromium') await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin: 'http://127.0.0.1:8080' });
+      await page.evaluate((t) => navigator.clipboard.writeText(t), fake);
+      await page.click('#finish');
+      await page.waitForTimeout(1500);
+    } catch (e) { via = 'clipboard-error ' + String(e).slice(0, 80); }
+    if (!/Completing|Signed in|expired/i.test(await page.textContent('#loginStatus'))) {
+      via += ' -> manual box';
+      if (!(await page.isVisible('#paste'))) await page.click('#manualToggle');
+      await page.fill('#paste', fake);   // the input handler forwards it
+    }
+    out.login.via = via; console.log('callback delivered via', via);
     let msg = '';
-    for (let i = 0; i < 90; i++) { msg = await page.textContent('#loginMsg'); if (/failed|accepted|expired|Signed in|not signed/i.test(msg)) break; await page.waitForTimeout(1000); }
+    for (let i = 0; i < 90; i++) { msg = (await page.textContent('#loginStatus')) + ' | ' + (await page.textContent('#loginMsg')); if (/failed|accepted|not signed|Could not reach|not the sign-in/i.test(msg)) break; await page.waitForTimeout(1000); }
     out.login.msg = msg;
-    console.log('login message:', msg);
-    // The guest's login server got our state (no "State mismatch") and tried to exchange the dummy code.
-    check('pasted callback reached the guest login server (token exchange fails for dummy code)', /Sign-in failed|accepted/i.test(msg) && !/State mismatch|not the sign-in address|expired|Could not reach/i.test(msg), msg.slice(0, 200));
+    const lf = (await page.evaluate(() => window.pwaCodex.loginState())).lastForward;
+    out.login.lastForward = lf;
+    console.log('login status/message:', msg, '| guest answered:', JSON.stringify(lf));
+    // The guest's login server accepted our state (no "State mismatch") and tried to exchange the dummy code.
+    check('pasted callback reached the guest login server with the right state (dummy code exchange fails)',
+      lf && lf.status && !/State mismatch/.test(lf.body) && /expired|failed|not signed/i.test(msg) && !/not the sign-in address|Could not reach/i.test(msg),
+      `${lf && lf.status} ${(lf && lf.body || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').slice(0, 160)}`);
     // A wrong state must be refused by the same server (proves routing, not luck).
-    await page.click('#signin'); await page.waitForTimeout(500);
+    await page.click('#signin'); await page.click('#introGo'); await page.waitForTimeout(500);
     for (let i = 0; i < 60; i++) { ls = await page.evaluate(() => window.pwaCodex.loginState()); if (ls && ls.phase === 'waiting' && ls.state) break; await page.waitForTimeout(1000); }
     const wrong = await page.evaluate(() => window.pwaCodex.forwardCallback('http://localhost:1455/auth/callback?code=x&state=wrong'));
     check('wrong state is refused by guest (State mismatch)', wrong && wrong.status === 400 && /State mismatch/.test(wrong.body || ''), JSON.stringify(wrong));
@@ -89,6 +107,9 @@ try {
     check('codex app-server answers JSON-RPC', /"(result|error)"/.test(as), as.slice(0, 160));
 
     // ---- repeat load: shell from the SW cache, codex from the persistent disk ----
+    // CODEX_HOME persistence marker (stands in for auth.json / sessions; no real credentials)
+    await page.evaluate(() => window.pwaCodex.sh('mkdir -p ~/.codex && echo persist-test-$RANDOM > ~/.codex/pwa-persist-test && cat ~/.codex/pwa-persist-test'));
+    const marker1 = (await page.evaluate(() => window.pwaCodex.sh('cat ~/.codex/pwa-persist-test'))).stdout.trim();
     const pre = await page.evaluate(async () => {
       const synced = await window.pwaCodex.vm.sync({ timeout: 60000 }).catch((e) => 'err ' + e);
       const r = await window.pwaCodex.sh('ls -la /usr/local/bin/codex /usr/local/lib/codex.sha256 2>&1; mount | grep -E " / |/data" ; df -h / /data 2>/dev/null | tail -3', { user: 'root' });
@@ -105,6 +126,11 @@ try {
     const post = await page.evaluate(() => window.pwaCodex.sh('ls -la /usr/local/lib/ 2>&1; mount | grep -E " / |/data"', { user: 'root' }).then((r) => r.stdout).catch((e) => String(e)));
     console.log('after reload:', JSON.stringify(post));
     check('repeat load does not download codex from the network', !(b2.files || {})['codex.zst'], `codex source=${r2.src} disk=${r2.diag && r2.diag.disk}`);
+    const marker2 = (await page.evaluate(() => window.pwaCodex.sh('cat ~/.codex/pwa-persist-test 2>&1'))).stdout.trim();
+    check('CODEX_HOME survives reload (data disk)', marker1 && marker1 === marker2, `${marker1} -> ${marker2}`);
+    const v2 = await page.evaluate(() => window.pwaCodex.sh('codex --version'));
+    check('codex runs after reload', /codex-cli 0\.174\.0/.test(v2.stdout), v2.stdout.trim());
+    console.log(`INFO codex after reload from ${r2.src}; reinstall ms=${r2.diag && r2.diag.codexInstallMs || 0}`);
     console.log(`INFO disk persistence across reload: ${r2.src === 'disk' ? 'yes' : 'NO (codex reinstalled from ' + r2.src + ')'} disk=${r2.diag && r2.diag.disk}`);
     await page.screenshot({ path: `repeat-${bname}.png` });
   }
