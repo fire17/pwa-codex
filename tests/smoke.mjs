@@ -320,7 +320,19 @@ try {
       itC = await page.evaluate((id) => window.pwaCodex.items(id), cid);
       console.log('INFO turn typed in the TUI:', JSON.stringify({ t5, items: itC.slice(-3) }));
       check('Group C: a message typed in the Terminal TUI streams into the chat (same thread)', t5 && itC.some((x) => x.c === 'user' && /hello from the terminal/i.test(x.t)) && itC[itC.length - 1].c === 'codex', JSON.stringify(itC.slice(-2)));
+      await page.evaluate((id) => window.pwaCodex.open(id), cid); await page.waitForTimeout(600);
+      await page.evaluate(() => { const m = document.querySelector('#msgs'); m.scrollTop = 0; });
+      const cards = await page.evaluate(() => [...document.querySelectorAll('#msgs .it.harness')].filter((e) => e.offsetParent && e.getBoundingClientRect().height > 8).map((e) => e.querySelector('.hh').textContent));
+      const errUi = await page.evaluate(() => { const e = [...document.querySelectorAll('#msgs .it.error')].pop(); return e ? { line: e.querySelector('.bub').textContent, hasDetails: !!e.querySelector('.ed'), detailsHidden: !!(e.querySelector('.ed .hb') || {}).hidden } : null; });
+      console.log('INFO visible activity cards:', JSON.stringify({ cards, errUi }));
+      check('Group C: reasoning / exec / file-change cards are visible in the chat by default (APK harness cards)', cards.some((h) => /^💭/.test(h)) && cards.some((h) => /^\$ .*hi-from-tool.*\[exit 0\]/.test(h)) && cards.some((h) => /^✎ .*live-test\.txt/.test(h)), JSON.stringify(cards));
+      check('Group C: errors show one human line (no raw JSON) with tappable details', errUi && /^Request failed: bad request on purpose/.test(errUi.line) && !/[{}]/.test(errUi.line) && errUi.hasDetails && errUi.detailsHidden, JSON.stringify(errUi));
+      const he = await page.evaluate(() => [window.pwaCodex.humanError('unexpected status 401 Unauthorized: Missing bearer or basic authentication in header'), window.pwaCodex.humanError('{"error":{"message":"x is wrong","type":"invalid_request_error"}}')]);
+      check('Group C: error humanizer (401 -> sign-in line; JSON -> message)', /^Not signed in/.test(he[0].short) && he[1].short === 'Request failed: x is wrong' && he[0].details.length > 0, JSON.stringify(he.map((x) => x.short)));
       await page.screenshot({ path: `ui-${bname}${variant ? '-' + variant : ''}-13-live-chat-tools.png` });
+      await page.evaluate(() => { const c = document.querySelector('#msgs .it.harness .hc'); if (c) c.click(); const e = [...document.querySelectorAll('#msgs .it.error .ed')].pop(); if (e) { e.click(); e.scrollIntoView({ block: 'center' }); } });
+      await page.waitForTimeout(300);
+      await page.screenshot({ path: `ui-${bname}${variant ? '-' + variant : ''}-13b-live-cards-open.png` });
       await page.click('#termBtn');
       for (let i = 0; i < 20; i++) { if (/Hello from the mock|terminal/i.test(await page.evaluate(() => window.pwaCodex.termText()))) break; await page.waitForTimeout(1000); }
       await page.screenshot({ path: `ui-${bname}${variant ? '-' + variant : ''}-14-live-terminal.png` });

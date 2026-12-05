@@ -160,7 +160,8 @@
   .hc { background:var(--hcard); border-radius:10px; padding:6px 10px; cursor:pointer; }          /* :356-357 */
   .hc .hh { font:12px var(--mono); color:var(--dim); white-space:pre-wrap; overflow-wrap:anywhere; } /* :358-359 */
   .hc .hb { font:11px var(--mono); color:var(--hbody); white-space:pre-wrap; overflow-wrap:anywhere; padding-top:4px; } /* :361-365 */
-  #msgs:not(.expanded) .it.harness { display:none; }                                               /* :384 */
+  #msgs:not(.expanded) .it.harness { display:none; }                                               /* :384 (⊖ collapses; shown by default) */
+  .it.error .ed { margin-top:4px; }                                                                 /* error details: tap to open */
   #statusLine { font-size:12px; color:var(--dim); padding:2px 16px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-height:20px; } /* :208-211 */
   #composer { display:flex; align-items:flex-end; gap:8px; padding:6px 10px 10px; }               /* :227, 245 */
   #input { flex:1; min-width:0; font:inherit; font-size:16px; color:var(--fg); background:var(--input); border:0; border-radius:22px; padding:10px 16px; resize:none; outline:none; max-height:9.5em; line-height:1.35; } /* :232-236 */
