@@ -29,6 +29,7 @@
   #steps li { text-align:center; color:var(--dim); opacity:.5; }
   #steps li[data-state=run] { opacity:1; } #steps li[data-state=ok] { opacity:1; color:var(--acc); }
   #steps li[data-state=fail] { opacity:1; color:var(--err); } #steps li[data-state=idle] { opacity:1; color:var(--fg); }
+  #st-codex[data-state=fail] { cursor:pointer; text-decoration:underline dotted; }
   #steps .t { display:block; font-size:11px; color:var(--dim); overflow-wrap:anywhere; }
   #msgs { display:flex; flex-direction:column; gap:8px; }
   .msg { white-space:pre-wrap; overflow-wrap:anywhere; padding:9px 12px; border-radius:14px; max-width:92%; }
@@ -66,7 +67,7 @@
 <main>
   <section class="card"><ul id="steps">
     <li id="st-engine">Engine<span class="t"></span></li><li id="st-linux">Linux<span class="t"></span></li>
-    <li id="st-net">Network<span class="t"></span></li><li id="st-codex">Codex<span class="t"></span></li>
+    <li id="st-codex">Codex<span class="t"></span></li><li id="st-net">Network<span class="t"></span></li>
     <li id="st-account">Account<span class="t"></span></li></ul></section>
   <section class="card" id="nojspi" hidden><b>This needs iOS 27 or newer.</b><br>PWA Codex runs real Linux in the page, which needs
     WebAssembly JSPI: Safari 27 / iOS 27+, Chrome or Edge 137+, or Firefox 153+.</section>

@@ -67,8 +67,11 @@ jobs:
           cp dl/fzstd/package/esm/index.mjs $S/vendor/fzstd.mjs; cp dl/fzstd/package/LICENSE $S/vendor/fzstd-LICENSE.txt 2>/dev/null || true
           cp dl/alpine.erofs dl/codex.zst $S/
           raw=$(sha256sum dl/codex | cut -d' ' -f1)
-          printf '{"build":"%s","codexVersion":"0.174.0","codexRawSha256":"%s","codexRawBytes":%s,"codexZstBytes":%s,"unkernel":"%s"}\n' \
-            "$B" "$raw" "$(stat -c %s dl/codex)" "$(stat -c %s dl/codex.zst)" "$UNKERNEL_VERSION" > $S/build.json
+          n=$(( $(stat -c %s dl/codex) / 65536 )); offs="0 $((n/7)) $((2*n/7)) $((3*n/7)) $((4*n/7)) $((5*n/7)) $((6*n/7)) $((n-1))"
+          samp=$(for o in $offs; do dd if=dl/codex bs=65536 skip=$o count=1 2>/dev/null; done | sha256sum | cut -d' ' -f1)
+          offj=$(echo $offs | sed 's/ /,/g')
+          printf '{"build":"%s","codexVersion":"0.174.0","codexRawSha256":"%s","codexRawBytes":%s,"codexZstBytes":%s,"codexSampleOffsets":[%s],"codexSampleSha256":"%s","unkernel":"%s"}\n' \
+            "$B" "$raw" "$(stat -c %s dl/codex)" "$(stat -c %s dl/codex.zst)" "$offj" "$samp" "$UNKERNEL_VERSION" > $S/build.json
           sed -i "s/__BUILD__/$B/g" $S/index.html $S/app.js $S/sw.js
           if grep -rl __BUILD__ $S; then echo "::error::__BUILD__ left"; exit 1; fi
           cat $S/build.json; (cd $S && find . -type f -printf '%s\t%p\n' | sort -k2 && du -sh .)

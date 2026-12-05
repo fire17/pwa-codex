@@ -10,7 +10,7 @@ const qs = new URLSearchParams(location.search);
 const S = (window.pwaState = { stage: 'start', steps: {}, diag: {}, codexSource: null, signedIn: null, errors: [] });
 
 // ---------- progressive setup UI ----------
-const STEPS = [['engine', 'Engine'], ['linux', 'Linux'], ['net', 'Network'], ['codex', 'Codex'], ['account', 'Account']];
+const STEPS = [['engine', 'Engine'], ['linux', 'Linux'], ['codex', 'Codex'], ['net', 'Network'], ['account', 'Account']];
 function step(k, state, text) {
   S.steps[k] = { state, text };
   const li = document.getElementById('st-' + k);
@@ -133,25 +133,49 @@ async function boot() {
   S.diag.boot = Math.round(performance.now() - t0); diag();
   step('linux', 'ok', 'Alpine ' + ready.stdout.trim());
   S.stage = 'linux';
-  await ensureCodex();
+  await runCodexStep();
   await restoreAuth();
   await refreshLogin();
   S.stage = 'ready';
 }
 window.pwaCodex = { sh: (cmd, o) => sh(cmd, o), get vm() { return S.vm; } };
 function sh(cmd, o = {}) { return S.vm.exec('sh', ['-c', cmd], { timeout: 60000, ...o }); }
+// exec's `timeout` only covers reaching the guest; this also kills the command itself after `ms`.
+async function shT(cmd, ms, o = {}) {
+  const ac = new AbortController(); const t = setTimeout(() => ac.abort(), ms);
+  try { return await sh(cmd, { ...o, signal: ac.signal }); }
+  catch (e) { return { exitCode: -1, stdout: '', stderr: '', timedOut: ac.signal.aborted, error: String(e && e.message || e) }; }
+  finally { clearTimeout(t); }
+}
 
 // ---------- codex: streamed from this origin (then from the SW cache) into the persistent disk ----------
 // The marker file is never trusted alone: a boot checks the binary's size AND that it runs --version.
 // The marker is written last, after sync and a re-read of the binary's hash.
-async function codexInstalled() {
-  const r = await sh(`f=/usr/local/bin/codex; [ -x $f ] && [ "$(stat -c %s $f)" = "${Number(B.codexRawBytes) || 0}" ] && grep -qx "${B.codexRawSha256}" /usr/local/lib/codex.sha256 2>/dev/null && $f --version`, { user: 'root', timeout: 60000 }).catch(() => ({ exitCode: 1, stdout: '' }));
-  return r.exitCode === 0 && /codex-cli/.test(r.stdout);
+// Installed = right size + sampled-block hash (catches a file whose size survived but whose data did not)
+// + marker + runs --version. Each check is time-boxed; a timeout is retried once.
+async function codexCheck() {
+  const off = (B.codexSampleOffsets || []).join(' ');
+  const cmd = `f=/usr/local/bin/codex; [ -x $f ] || { echo MISSING; exit 3; }; ` +
+    `[ "$(stat -c %s $f)" = "${Number(B.codexRawBytes) || 0}" ] || { echo SIZE; exit 4; }; ` +
+    (off ? `[ "$(for o in ${off}; do dd if=$f bs=65536 skip=$o count=1 2>/dev/null; done | sha256sum | cut -d' ' -f1)" = "${B.codexSampleSha256}" ] || { echo DATA; exit 5; }; ` : '') +
+    `grep -qx "${B.codexRawSha256}" /usr/local/lib/codex.sha256 2>/dev/null || { echo MARKER; exit 6; }; $f --version`;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const r = await shT(cmd, 10000 * attempt, { user: 'root' });
+    if (r.exitCode === 0 && /codex-cli/.test(r.stdout)) return { ok: true, version: r.stdout.trim() };
+    if (!r.timedOut) return { ok: false, why: (r.stdout.trim().split('\n').pop() || 'BROKEN') };
+    step('codex', 'run', 'check is slow — retrying…');
+  }
+  return { ok: false, why: 'TIMEOUT' };
 }
+const WHY = { MISSING: 'codex not installed yet — installing…', SIZE: 'codex incomplete — reinstalling…', DATA: 'codex damaged — reinstalling…',
+  MARKER: 'codex unverified — reinstalling…', BROKEN: 'codex did not start — reinstalling…', TIMEOUT: 'check timed out — reinstalling…' };
 async function ensureCodex() {
   step('codex', 'run', 'checking…');
   const want = B.codexRawSha256;
-  if (want && await codexInstalled()) { S.codexSource = 'disk'; return codexReady(); }
+  const c = await codexCheck();
+  S.diag.codexCheck = c.ok ? 'ok' : c.why;
+  if (c.ok) { S.codexSource = 'disk'; S.codexVersion = c.version; step('codex', 'ok', c.version + ' (saved)'); diag(); return; }
+  step('codex', 'run', WHY[c.why] || WHY.BROKEN);
   await sh('rm -f /usr/local/lib/codex.sha256 /usr/local/bin/codex.part', { user: 'root' }).catch(() => {});
   S.codexSource = 'download';
   try { const kc = await caches.open('pwacodex-blobs'); if (await kc.match(new URL('codex.zst?sha=' + want, location.href).href)) S.codexSource = 'cache'; } catch {}
@@ -170,7 +194,7 @@ async function ensureCodex() {
     const { done, value } = await reader.read();
     if (done) { dec.push(new Uint8Array(0), true); } else { got += value.length; dec.push(value); }
     for (const c of out.splice(0)) await w.write(c);
-    step('codex', 'run', `${verb} ${(got / 1048576).toFixed(0)}${total ? ' / ' + (total / 1048576).toFixed(0) : ''} MB`);
+    step('codex', 'run', `${verb} ${total ? Math.min(99, Math.round(got * 100 / total)) + '%' : (got / 1048576).toFixed(0) + ' MB'}`);
     if (done) break;
   }
   await w.close(); await sub.ended;
@@ -182,14 +206,25 @@ async function ensureCodex() {
   S.diag.codexInstallMs = Math.round(performance.now() - t0); S.diag.codexFrom = S.codexSource;
   return codexReady();
 }
+async function runCodexStep() {
+  if (S.codexBusy) return; S.codexBusy = true;
+  try { await ensureCodex(); }
+  catch (e) { S.diag.codexError = String(e && e.message || e); step('codex', 'fail', (/checksum/.test(S.diag.codexError) ? 'download damaged' : /codex\.zst/.test(S.diag.codexError) ? 'download failed' : 'install failed') + ' — tap to retry'); }
+  finally { S.codexBusy = false; renderGates(); }
+}
+document.getElementById('st-codex').addEventListener('click', async () => {
+  if (!S.vm || S.codexBusy || (S.steps.codex && S.steps.codex.state === 'ok')) return;
+  await runCodexStep(); if (S.steps.codex.state === 'ok' && S.signedIn == null) refreshLogin();
+});
 async function syncDisk() { try { await S.vm.sync({ timeout: 60000 }); } catch {} }
 // Flush the data disk whenever iOS may suspend or kill the tab.
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden' && S.vm) syncDisk(); });
 addEventListener('pagehide', () => { if (S.vm) syncDisk(); });
 async function codexReady() {
-  const r = await S.vm.exec('codex', ['--version']);
+  const r = await shT('codex --version', 20000);
   S.codexVersion = r.stdout.trim();
-  step('codex', r.exitCode === 0 ? 'ok' : 'fail', S.codexVersion + (S.codexSource === 'disk' ? ' (saved)' : S.codexSource === 'cache' ? ' (from cache)' : ''));
+  if (r.exitCode !== 0) { step('codex', 'fail', (r.timedOut ? 'check timed out' : 'codex did not start') + ' — tap to retry'); return; }
+  step('codex', 'ok', S.codexVersion + (S.codexSource === 'disk' ? ' (saved)' : S.codexSource === 'cache' ? ' (from cache)' : ''));
   diag();
 }
 
