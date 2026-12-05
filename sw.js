@@ -1,0 +1,62 @@
+// Offline shell + cross-origin isolation (COOP/COEP added to same-origin responses, like coi-serviceworker).
+// __BUILD__ is replaced by the commit SHA in CI, so every deploy gets a fresh cache.
+const CACHE = 'pwacodex-__BUILD__';
+const SHELL = ['./', 'index.html', 'app.js?v=__BUILD__', 'build.json?v=__BUILD__', 'manifest.webmanifest', 'icon.svg', 'icon-180.png',
+  'icon-192.png', 'icon-512.png', 'vendor/fzstd.mjs', 'unkernel/web.mjs', 'unkernel/_chunks/core.mjs'];
+// codex.zst is never cached: it is installed once into the persistent Linux disk.
+const NO_CACHE = /\/codex\.zst$/;
+
+self.addEventListener('install', (e) => {
+  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).catch(() => {}).then(() => self.skipWaiting()));
+});
+self.addEventListener('activate', (e) => {
+  e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== CACHE).map((k) => caches.delete(k)))).then(() => self.clients.claim()));
+});
+
+function isolate(res) {
+  if (!res || res.status === 0 || res.type === 'opaque') return res;
+  const h = new Headers(res.headers);
+  h.set('Cross-Origin-Opener-Policy', 'same-origin');
+  h.set('Cross-Origin-Embedder-Policy', 'require-corp');
+  h.set('Cross-Origin-Resource-Policy', 'cross-origin');
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers: h });
+}
+
+async function rangeFromCache(req, url) {
+  const c = await caches.open(CACHE);
+  let full = await c.match(url.pathname);
+  if (!full) {
+    const r = await fetch(url.pathname, { cache: 'no-store' });
+    if (!r.ok) return fetch(req);
+    await c.put(url.pathname, r.clone());
+    full = r;
+  }
+  const blob = await full.blob();
+  const m = /bytes=(\d+)-(\d*)/.exec(req.headers.get('range'));
+  const s = +m[1], e = m[2] ? Math.min(+m[2], blob.size - 1) : blob.size - 1;
+  return new Response(blob.slice(s, e + 1), { status: 206, headers: {
+    'Content-Type': 'application/octet-stream', 'Content-Range': `bytes ${s}-${e}/${blob.size}`, 'Content-Length': String(e - s + 1), 'Accept-Ranges': 'bytes' } });
+}
+
+async function handle(req) {
+  const url = new URL(req.url);
+  if (req.mode === 'navigate') {
+    try { const r = await fetch(req); const c = await caches.open(CACHE); c.put(req, r.clone()); return isolate(r); }
+    catch { return isolate((await caches.match(req)) || (await caches.match('index.html'))); }
+  }
+  if (NO_CACHE.test(url.pathname)) return isolate(await fetch(req));
+  if (req.headers.has('range') && /\.erofs$/.test(url.pathname)) return isolate(await rangeFromCache(req, url));
+  const hit = await caches.match(req);
+  if (hit) return isolate(hit);
+  const r = await fetch(req);
+  if (r.ok && r.status === 200 && !req.headers.has('range')) { const c = await caches.open(CACHE); c.put(req, r.clone()); }
+  return isolate(r);
+}
+
+self.addEventListener('fetch', (e) => {
+  const req = e.request;
+  if (req.method !== 'GET') return;
+  if (req.cache === 'only-if-cached' && req.mode !== 'same-origin') return;
+  if (new URL(req.url).origin !== location.origin) return;   // cross-origin: CORS as usual
+  e.respondWith(handle(req));
+});

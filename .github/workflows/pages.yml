@@ -1,0 +1,134 @@
+name: pages
+
+# Build the site, smoke-test it in headless WebKit + Chromium against a local Wisp relay,
+# and deploy to GitHub Pages only when every smoke test is green.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: pwa-codex-pages
+  cancel-in-progress: true
+
+env:
+  # unkernel is younger than the 3-week dependency rule: owner waiver for this app (2026-12-05).
+  UNKERNEL_VERSION: 0.3.0-261202-b033dc7
+  UNKERNEL_INTEGRITY: sha512-j09cYr6iNkv9sNRKbfXKmZx1JFe2E8VY4rOPB8pMw1zOg/vAIl6Mm51CRRfqr+xyhFYkZ8x6CuEvJQmzO9kfaw==
+  FZSTD_VERSION: 0.1.1
+  FZSTD_INTEGRITY: sha512-dkuVSOKKwh3eas5VkJy1AW1vFpet8TA/fGmVA5krThl8YcOVE/8ZIoEA1+U1vEn5ckxxhLirSdY837azmbaNHA==
+  CODEX_URL: https://github.com/openai/codex/releases/download/rust-v0.174.0/codex-aarch64-unknown-linux-musl.zst
+  CODEX_SHA256: e9efa398f0103eeb6146575f2840766e25da9a3fa6a968bd44c7cf6e69daa5c2
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions: { contents: read }
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: { node-version: '24.11.0' }
+      - name: Pinned packages (integrity checked)
+        run: |
+          set -euo pipefail
+          mkdir -p dl && cd dl
+          npmget() { curl -fsSL -o "$4" "https://registry.npmjs.org/$1/-/$1-$2.tgz"; got="sha512-$(openssl dgst -sha512 -binary "$4" | base64 -w0)"; [ "$got" = "$3" ] || { echo "integrity mismatch $1@$2: $got"; exit 1; }; }
+          npmget unkernel "$UNKERNEL_VERSION" "$UNKERNEL_INTEGRITY" unkernel.tgz
+          npmget fzstd "$FZSTD_VERSION" "$FZSTD_INTEGRITY" fzstd.tgz
+          mkdir unkernel fzstd && tar -xzf unkernel.tgz -C unkernel && tar -xzf fzstd.tgz -C fzstd
+          npm install --no-audit --no-fund --prefix fetch ./unkernel.tgz >/dev/null
+      - name: Alpine 3.24 aarch64 image (fetchDistro checks size + SHA-256)
+        run: |
+          cd dl/fetch && node --input-type=module -e "import {fetchDistro} from 'unkernel'; import fs from 'node:fs'; fs.copyFileSync(await fetchDistro('alpine'), '../alpine.erofs')"
+          sha256sum ../alpine.erofs
+      - name: Official codex aarch64 musl (sha256 checked)
+        run: |
+          set -euo pipefail
+          sudo apt-get -qq update && sudo apt-get -qq install -y zstd librsvg2-bin >/dev/null
+          curl -fsSL -o dl/codex.official.zst "$CODEX_URL"
+          echo "$CODEX_SHA256  dl/codex.official.zst" | sha256sum -c -
+          zstd -d -q dl/codex.official.zst -o dl/codex
+          # Re-pack at level 19 (8 MiB window) so the page's streaming decoder (fzstd) handles it; the raw sha is checked in the guest.
+          zstd -19 -T0 -q dl/codex -o dl/codex.zst
+          ls -l dl/codex dl/codex.zst dl/codex.official.zst
+      - name: Assemble site
+        run: |
+          set -euo pipefail
+          S=_site; B=${GITHUB_SHA::7}
+          mkdir -p $S/unkernel $S/vendor
+          cp index.html app.js sw.js manifest.webmanifest icon.svg LICENSE .nojekyll $S/
+          for n in 180 192 512; do rsvg-convert -w $n -h $n icon.svg -o $S/icon-$n.png; done
+          cp -r dl/unkernel/package/dist/. $S/unkernel/
+          rm -f $S/unkernel/*.d.mts $S/unkernel/_chunks/*.d.mts $S/unkernel/cli.mjs $S/unkernel/node.mjs
+          cp dl/unkernel/package/LICENSE $S/unkernel/LICENSE.txt; cp dl/unkernel/package/THIRD-PARTY.md $S/unkernel/THIRD-PARTY.md
+          cp dl/fzstd/package/esm/index.mjs $S/vendor/fzstd.mjs; cp dl/fzstd/package/LICENSE $S/vendor/fzstd-LICENSE.txt 2>/dev/null || true
+          cp dl/alpine.erofs dl/codex.zst $S/
+          raw=$(sha256sum dl/codex | cut -d' ' -f1)
+          printf '{"build":"%s","codexVersion":"0.174.0","codexRawSha256":"%s","codexRawBytes":%s,"codexZstBytes":%s,"unkernel":"%s"}\n' \
+            "$B" "$raw" "$(stat -c %s dl/codex)" "$(stat -c %s dl/codex.zst)" "$UNKERNEL_VERSION" > $S/build.json
+          sed -i "s/__BUILD__/$B/g" $S/index.html $S/app.js $S/sw.js
+          if grep -rl __BUILD__ $S; then echo "::error::__BUILD__ left"; exit 1; fi
+          cat $S/build.json; (cd $S && find . -type f -printf '%s\t%p\n' | sort -k2 && du -sh .)
+      - uses: actions/upload-pages-artifact@v3
+        with: { path: _site }
+
+  smoke:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions: { contents: read }
+    strategy:
+      fail-fast: false
+      matrix: { browser: [webkit, chromium] }
+    name: smoke (${{ matrix.browser }})
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: { node-version: '24.11.0' }
+      - uses: actions/download-artifact@v4
+        with: { name: github-pages, path: art }
+      - name: Unpack site
+        run: mkdir -p _site && tar -xf art/artifact.tar -C _site && ls _site
+      - name: Test deps
+        working-directory: tests
+        run: |
+          npm install --no-audit --no-fund --before=2026-11-14 >/dev/null
+          npx playwright install --with-deps ${{ matrix.browser }} >/dev/null
+      - name: Smoke (boot, codex --version, exec 401 via local Wisp relay, reload from cache)
+        working-directory: tests
+        run: |
+          nohup node serve.mjs ../_site > serve.log 2>&1 &
+          nohup npx wisp-js-server -H 127.0.0.1 -P 5001 -L WARN > wisp.log 2>&1 &
+          sleep 3
+          node smoke.mjs ${{ matrix.browser }} 2>&1 | tee smoke.log
+      - name: Summary
+        if: always()
+        working-directory: tests
+        run: |
+          { echo "## ${{ matrix.browser }}"; echo '```'; grep -E '^(RESULT|FIRST|REPEAT|PASS|FAIL)' smoke.log || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: smoke-${{ matrix.browser }}
+          path: |
+            tests/smoke.log
+            tests/smoke-*.json
+            tests/*.png
+            tests/serve.log
+
+  deploy:
+    needs: smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4

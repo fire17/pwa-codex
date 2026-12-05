@@ -1,0 +1,2 @@
+{ "name": "pwa-codex-smoke", "private": true, "type": "module",
+  "dependencies": { "playwright": "1.65.0", "@mercuryworkshop/wisp-js": "0.5.2" } }
