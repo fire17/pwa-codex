@@ -724,7 +724,13 @@ function applyLimits(snap) {
 }
 window.pwaCodex.fmtWindow = (w, f) => fmtWindow(w, f);
 window.pwaCodex.applyLimits = (snap) => applyLimits(snap);
-window.pwaCodex.limitsView = () => ({ rows: [...document.querySelectorAll('#limitsBody .lim')].map((d) => d.textContent.replace(/\s+/g, ' ').trim()), card: (() => { const c = document.querySelector('#accts .acard[data-cur="1"]'); return c ? { mt: c.querySelector('.mt').textContent, bars: [...c.querySelectorAll('.mini')].map((m) => m.textContent) } : null; })(), raw: S.limits && S.limits.raw });
+window.pwaCodex.limitsView = () => {
+  const txt = (el) => [...el.querySelectorAll('span, .ld')].map((x) => x.textContent.trim()).filter(Boolean).join(' ');
+  const c = document.querySelector('#accts .acard[data-cur="1"]');
+  const tmp = document.createElement('div'); const inf = A.info[A.cur] || {}; miniBars(tmp, inf.snap);   // the bars this account's card draws
+  return { rows: [...document.querySelectorAll('#limitsBody .lim')].map(txt), card: c ? { mt: c.querySelector('.mt').textContent, bars: [...c.querySelectorAll('.mini')].map(txt) } : null,
+    curBars: [...tmp.querySelectorAll('.mini')].map(txt), cardsShown: document.querySelectorAll('#accts .acard').length, raw: S.limits && S.limits.raw };
+};
 async function refreshLimits() {
   if (S.limitsBusy) return; S.limitsBusy = true;
   $('#limitsRefresh').disabled = true; $('#limitsRefresh').textContent = '…'; $('#limitsUpdated').textContent = 'Checking limits…';

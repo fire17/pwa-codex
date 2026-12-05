@@ -130,13 +130,22 @@ jobs:
           sleep 3
           rc=0
           node smoke.mjs ${{ matrix.browser }} 2>&1 | tee smoke.log || rc=$?
-          if [ "${{ matrix.browser }}" = webkit ]; then node smoke.mjs webkit opfs 2>&1 | tee smoke-opfs.log || echo 'webkit forced-OPFS variant failed (diagnostic only)'; fi
           exit $rc
+      # DIAGNOSTIC ONLY: WebKit with the OPFS data disk forced. WebKit is known to drop OPFS writes across a reload
+      # (run 47554212377), which is why the app uses IndexedDB there. Expected to lose data; it never gates deploy.
+      - name: "DIAGNOSTIC (OPFS, expected to lose data; non-blocking)"
+        if: always() && matrix.browser == 'webkit'
+        continue-on-error: true
+        working-directory: tests
+        run: |
+          echo '::notice title=DIAGNOSTIC OPFS::forced-OPFS WebKit variant; WebKit drops OPFS writes on reload, so reload checks are expected to FAIL here. Not a gate.'
+          node smoke.mjs webkit opfs 2>&1 | sed -u 's/^\(PASS\|FAIL\|RESULT\)/[DIAGNOSTIC-OPFS] \1/' | tee smoke-opfs.log || true
       - name: Summary
         if: always()
         working-directory: tests
         run: |
-          { echo "## ${{ matrix.browser }}"; echo '```'; grep -hE '^(RESULT|FIRST|REPEAT|PASS|FAIL|INFO)' smoke.log smoke-opfs.log || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          { echo "## ${{ matrix.browser }} (gate: decides deploy)"; echo '```'; grep -hE '^(RESULT|FIRST|REPEAT|PASS|FAIL|INFO)' smoke.log || true; echo '```'
+            if [ -f smoke-opfs.log ]; then echo "## DIAGNOSTIC (OPFS, expected to lose data; never gates deploy)"; echo '```'; grep -hE '^\[DIAGNOSTIC-OPFS\] (RESULT|FAIL)' smoke-opfs.log || true; echo '```'; fi; } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:

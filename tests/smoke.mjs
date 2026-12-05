@@ -169,8 +169,8 @@ try {
       window.pwaCodex.fmtWindow({ usedPercent: null }, 'x'), window.pwaCodex.fmtWindow({ used_percent: 7, window_minutes: 300 }, 'y')]);
     console.log('INFO limit windows:', JSON.stringify(fw));
     const schemaKeys = /field usedPercent/.test(sch.stdout) && /field windowDurationMins/.test(sch.stdout) && /field resetsAt/.test(sch.stdout);
-    if (!/files: \S/.test(sch.stdout)) console.log('INFO rate-limit schema: generator wrote no RateLimitWindow file; parser checked against Usage.java fields only');
-    check('F4: the limits parser reads the fields this codex declares (usedPercent, windowDurationMins, resetsAt)', (schemaKeys || !/files: \S/.test(sch.stdout)) && fw[0].name === '5-hour' && fw[0].used === 42 && /resets in 3 h/.test(fw[0].reset) && fw[1].name === 'Weekly' && fw[1].used === 12 && /resets in 2 d 5 h/.test(fw[1].reset) && fw[2] === null && fw[3].used === 7, JSON.stringify({ schemaKeys, fw }));
+    if (!/files:\s+\S/.test(sch.stdout)) console.log('INFO rate-limit schema: generator wrote no RateLimitWindow file; parser checked against Usage.java fields only');
+    check('F4: the limits parser reads the fields this codex declares (usedPercent, windowDurationMins, resetsAt)', (schemaKeys || !/files:\s+\S/.test(sch.stdout)) && fw[0].name === '5-hour' && fw[0].used === 42 && /resets in 3 h/.test(fw[0].reset) && fw[1].name === 'Weekly' && fw[1].used === 12 && /resets in 2 d 5 h/.test(fw[1].reset) && fw[2] === null && fw[3].used === 7, JSON.stringify({ schemaKeys, fw }));
     const cap = await page.evaluate(() => window.pwaCodex.turnCap());
     console.log('INFO turn cap:', JSON.stringify(cap));
     check('RAM cap on running turns = max(1, floor((RAM-600)/350))', cap.cap === Math.max(1, Math.floor((cap.ram - 600) / 350)), JSON.stringify(cap));
@@ -444,7 +444,8 @@ try {
       const lvw = await page.evaluate(() => window.pwaCodex.limitsView());
       await page.screenshot({ path: `ui-${bname}${variant ? '-' + variant : ''}-23-limits.png` });
       console.log('INFO limits view:', JSON.stringify({ sawRl, lvw }));
-      check('F4: a rate-limit snapshot fills the home card (5-hour / Weekly, % used, resets in) and the account mini bars', sawRl >= 1 && /5-hour 63% used resets in 2 h/.test(lvw.rows[0] || '') && /Weekly 21% used resets in 3 d/.test(lvw.rows[1] || '') && lvw.card && lvw.card.bars.length === 2 && !/limits unavailable/.test(lvw.card.mt), JSON.stringify(lvw));
+      // no account is signed in yet here (Group D creates codex2 later), so there are no cards: check the bars the card would draw
+      check('F4: a rate-limit snapshot fills the home card (5-hour / Weekly, % used, resets in) and the account mini bars', sawRl >= 1 && /^5-hour 63% used resets in (1 h 59 m|2 h 0 m)/.test(lvw.rows[0] || '') && /^Weekly 21% used resets in (2 d 23 h|3 d 0 h)/.test(lvw.rows[1] || '') && lvw.curBars.join('|') === '5h 63%|Week 21%' && (!lvw.card || (lvw.card.bars.length === 2 && !/limits unavailable/.test(lvw.card.mt))), JSON.stringify(lvw));
       await page.evaluate(() => window.pwaCodex.setEngine(null, 'simple'));   // later sections start from the default
       await page.evaluate((ids) => ids.forEach((id) => window.pwaCodex.close(id)), [s0, nx]);
       await page.evaluate(() => window.pwaCodex.flushConvs());
