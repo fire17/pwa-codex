@@ -19,9 +19,9 @@ function step(k, state, text) {
 }
 function renderGates() {
   const ok = (k) => S.steps[k] && S.steps[k].state === 'ok';
-  $('#signin').disabled = !(ok('codex') && S.vm);
+  $('#signin').disabled = !(ok('codex') && S.vm && S.relay && S.relay.url);
   $('#send').disabled = !(ok('codex') && S.signedIn && !S.busy);
-  $('#chatGate').textContent = !ok('codex') ? 'Setting up…' : !S.signedIn ? 'Sign in to start chatting' : '';
+  $('#chatGate').textContent = !ok('codex') ? 'Setting up…' : S.relay && !S.relay.url ? 'Internet relay is offline: sign-in and chat need it.' : !S.signedIn ? 'Sign in to start chatting' : '';
 }
 function diag() {
   const d = S.diag;
@@ -62,25 +62,30 @@ const BATON_API = 'https://api.github.com/repos/fire17/torrent-relay/contents/ba
 const withTimeout = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), ms))]);
 const toWs = (u) => String(u).replace(/^wisps:/, 'wss:').replace(/^wisp:/, 'ws:');
 async function resolveRelay() {
+  const tried = (S.diag.relayTried = []);
   const p = qs.get('relay');
   if (p && /^(wss?|wisps?):\/\/\S+$/.test(p)) return { url: toWs(p), source: 'param' };
   const tryBaton = async (b) => {
-    if (!b || !b.url || (b.expires && Date.parse(b.expires) < Date.now())) throw new Error('no live baton');
+    if (!b) throw new Error('baton unreadable');
+    if (!b.url) throw new Error(b.stopped ? 'baton stopped ' + b.stopped : 'baton has no url');
+    if (b.expires && Date.parse(b.expires) < Date.now()) throw new Error('baton expired ' + b.expires);
     const h = await withTimeout(fetch('https://' + String(b.url).split('/')[2] + '/health', { cache: 'no-store' }), 4000);
     if (!h.ok) throw new Error('baton down');
     return { url: toWs(b.url), source: 'baton', until: b.expires || null };
   };
   const bust = Math.floor(Date.now() / 30000);
-  try { return await tryBaton(await withTimeout(fetch(BATON_URL + '?t=' + bust, { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)), 4000)); } catch {}
+  try { return await tryBaton(await withTimeout(fetch(BATON_URL + '?t=' + bust, { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)), 4000)); }
+  catch (e) { tried.push('baton(raw): ' + (e && e.message || e)); }
   try {
     const j = await withTimeout(fetch(BATON_API, { cache: 'no-store', headers: { Accept: 'application/vnd.github+json' } }).then((r) => (r.ok ? r.json() : null)), 4000);
     return await tryBaton(j && j.content ? JSON.parse(atob(String(j.content).replace(/\s/g, ''))) : null);
-  } catch {}
+  } catch (e) { tried.push('baton(api): ' + (e && e.message || e)); }
   return { url: '', source: 'none' };
 }
 
 // ---------- boot ----------
 const IS_WEBKIT = /AppleWebKit/.test(navigator.userAgent) && !/Chrome|Chromium|Edg\//.test(navigator.userAgent) || /iPhone|iPad|iPod/.test(navigator.userAgent);
+const STANDALONE = navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
 const MEM_LADDER = [2048, 1536, 1024, 768, 512, 384];   // never below 384: 256 MiB OOMs codex exec
 async function boot() {
   if (typeof WebAssembly.Suspending !== 'function') {
@@ -91,7 +96,9 @@ async function boot() {
   step('linux', 'run', 'starting…'); step('net', 'run', 'finding relay…');
   const relay = await resolveRelay();
   S.diag.relay = relay.source; diag();
-  step('net', relay.url ? 'ok' : 'fail', relay.url ? (relay.source === 'baton' ? 'relay (baton)' : 'relay (' + relay.source + ')') : 'no relay online');
+  S.relay = relay;
+  step('net', relay.url ? 'ok' : 'fail', relay.url ? (relay.source === 'baton' ? 'relay (baton)' : 'relay (' + relay.source + ')') : 'Internet relay is offline');
+  $('#offline').hidden = !!relay.url;
   const auto = U.autoMemoryMiB();
   const ask = Math.max(384, Number(qs.get('mem')) || Math.max(auto.mib, 1024, 2048));   // largest the device allows; ladder steps down
   const ladder = MEM_LADDER.filter((m) => m < ask && m >= 384);
@@ -329,13 +336,15 @@ async function signIn(deviceAuth) {
     }
   })().catch(() => {});
   S.authWin = win;
+  S.loginTail = () => text.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').replace(/(code|state|code_challenge)=[^&\s]+/g, '$1=<redacted>').slice(-600);
   pty.ended.then(async (e) => {
+    S.diag.loginExit = { at: new Date().toISOString(), end: e, tail: S.loginTail() };
     if (gen !== S.loginGen || S.forwarding) { S.login = null; S.loginPid = null; return; }   // replaced, or forwardCallback reports
     S.login = null; S.loginPid = null;
     await refreshLogin();
     if (S.signedIn) { syncDisk(); loginUi('done', ''); try { S.authWin && S.authWin.close(); } catch {} S.authWin = null; }
     else loginUi('expired', 'The sign-in helper stopped before it finished.');
-  }).catch(() => { if (gen === S.loginGen) { S.login = null; loginUi('expired', 'The sign-in helper stopped before it finished.'); } });
+  }).catch((err) => { S.diag.loginExit = { at: new Date().toISOString(), error: String(err && err.message || err), tail: S.loginTail && S.loginTail() }; if (gen === S.loginGen) { S.login = null; loginUi('expired', 'The sign-in helper stopped before it finished.'); } });
 }
 // Is the login process still alive in the guest? (iOS may have killed the tab or the worker.)
 async function loginAlive() {
@@ -343,23 +352,41 @@ async function loginAlive() {
   try { const r = await S.vm.exec('sh', ['-c', `kill -0 ${Number(S.loginPid)} 2>/dev/null && echo up`], { timeout: 10000 }); return r.stdout.includes('up'); }
   catch { return false; }
 }
+// Accepts the full callback URL, a partial URL, a "code=…&state=…" fragment, or the bare code.
+// state comes from our own `codex login` when missing; extra params (scope etc.) are passed through.
 function parseCallback(raw) {
-  const s = String(raw || '').trim();
-  let u = null;
-  try { u = new URL(/^[a-z]+:\/\//i.test(s) ? s : 'http://localhost:1455/auth/callback' + (s.startsWith('?') ? s : '?' + s)); } catch { return null; }
-  const code = u.searchParams.get('code'), state = u.searchParams.get('state');
+  let s = String(raw || '').trim().replace(/\s+/g, '');
+  if (!s) return null;
+  let q = '';
+  const i = s.indexOf('?');
+  if (i >= 0) q = s.slice(i + 1);
+  else if (/(^|[&#])code=/.test(s)) q = s.slice(s.search(/code=/));
+  else if (/^[A-Za-z0-9._~\-]{8,}$/.test(s) && !/^https?:/i.test(s)) q = 'code=' + s;   // a bare code
+  q = q.replace(/^[#&]+/, '').split('#')[0];
+  const p = new URLSearchParams(q);
+  const code = p.get('code');
   if (!code) return null;
-  return { code, state, path: (u.pathname && u.pathname !== '/' ? u.pathname : '/auth/callback') + u.search };
+  if (!p.get('state') && S.loginState) p.set('state', S.loginState);
+  const state = p.get('state');
+  return { code, state, rebuilt: !new URLSearchParams(q).get('state'), path: '/auth/callback?' + p.toString() };
 }
 async function forwardCallback(raw) {
+  if (S.relay && !S.relay.url) { loginUi(S.loginPhase, 'Internet relay is offline, so sign-in cannot finish right now.'); return null; }
   const cb = parseCallback(raw);
-  if (!cb) { $('#loginMsg').textContent = 'That is not the sign-in address. It starts with http://localhost:1455/auth/callback and contains code=.'; return null; }
+  if (!cb) { $('#loginMsg').textContent = 'That text has no sign-in code in it. Copy the address of the page that would not load (it contains code=).'; return null; }
+  if (!cb.state) { $('#loginMsg').textContent = 'Start sign-in first, then paste the address.'; return null; }
   if (!(await loginAlive())) { loginUi('expired', 'The app was closed while you were signing in.'); return { expired: true }; }
   loginUi('completing', S.loginState && cb.state && cb.state !== S.loginState ? 'This address is from an older sign-in attempt; trying anyway…' : '');
   let r, body;
   S.forwarding = true;
   try { r = await S.vm.fetch('http://127.0.0.1:1455' + cb.path); body = await r.text(); }
-  catch (e) { S.forwarding = false; loginUi('back', 'Could not reach the sign-in helper in Linux: ' + (e && e.message || e)); return { error: String(e) }; }
+  catch (e) {
+    S.forwarding = false; S.diag.forwardError = String(e && e.message || e);
+    const alive = await loginAlive();
+    if (S.login) { try { S.login.kill('KILL'); } catch {} }
+    loginUi('expired', alive ? 'Something went wrong finishing sign-in. Tap Sign in again.' : 'Sign-in timed out. Tap Sign in again.');
+    return { error: String(e), refused: /ECONNREFUSED/.test(String(e)) };
+  }
   S.lastForward = { status: r.status, body: body.slice(0, 400) };
   const plain = body.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
   for (let i = 0; i < 20 && S.login; i++) await new Promise((res) => setTimeout(res, 500));   // codex exits after a callback
@@ -374,7 +401,7 @@ async function pasteFromClipboard() {
   let t = '';
   try { t = await navigator.clipboard.readText(); }
   catch { S.showManual = true; loginUi(S.loginPhase, 'This browser did not let the app read the clipboard. Paste the address into the box below.'); return null; }
-  if (parseCallback(t) && /(localhost|127\.0\.0\.1)(:1455)?\/auth\/callback/.test(t)) { $('#paste').value = t; return forwardCallback(t); }
+  if (parseCallback(t) && /code=|(localhost|127\.0\.0\.1)(:1455)?\/auth\/callback/.test(t)) { $('#paste').value = t; return forwardCallback(t); }
   S.showManual = true;
   loginUi(S.loginPhase, t ? 'The copied text is not the sign-in address. On the page that would not load, long-press the address bar, tap Copy, and try again — or paste it below.'
     : 'The clipboard is empty. On the page that would not load, long-press the address bar, tap Copy, and try again — or paste it below.');
@@ -437,10 +464,14 @@ function onEvent(line, thinking) {
 // ---------- wiring ----------
 // "Sign in with ChatGPT" shows the explainer; "Continue to ChatGPT" (a tap, so window.open is allowed)
 // asks for notifications without waiting and starts `codex login`.
-$('#signin').onclick = () => { S.showManual = false; if (S.login) { try { S.login.kill('KILL'); } catch {} S.login = null; } loginUi('intro', ''); };
+function explainer() {
+  $('#howSafari').hidden = STANDALONE; $('#howApp').hidden = !STANDALONE;
+}
+$('#signin').onclick = () => { S.showManual = false; explainer(); if (S.login) { try { S.login.kill('KILL'); } catch {} S.login = null; } loginUi('intro', ''); };
 $('#introGo').onclick = () => {
   try { if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission().catch(() => {}); } catch {}
-  signIn(false).catch((e) => loginUi('expired', String(e.message || e)));
+  if (S.relay && !S.relay.url) { loginUi('idle', 'Internet relay is offline, so sign-in cannot work right now.'); return; }
+  signIn(false).catch((e) => { S.diag.signinError = String(e && e.message || e); loginUi('expired', 'Could not start sign-in. Tap Sign in again.'); });
 };
 $('#introCancel').onclick = () => loginUi('idle', '');
 $('#finish').onclick = () => pasteFromClipboard().catch((e) => loginUi('back', String(e.message || e)));
@@ -449,7 +480,7 @@ $('#pasteGo').onclick = () => forwardCallback($('#paste').value).catch((e) => ($
 $('#paste').addEventListener('input', () => { if (parseCallback($('#paste').value)) forwardCallback($('#paste').value); });
 $('#signout').onclick = async () => { await S.vm.exec('codex', ['logout']).catch(() => {}); await forgetAuth(); await syncDisk(); await refreshLogin(); loginUi('idle', ''); };
 $('#limitsRefresh').onclick = () => refreshLimits();
-window.pwaCodex.appServer = appServer; window.pwaCodex.refreshLimits = refreshLimits;
+window.pwaCodex.appServer = appServer; window.pwaCodex.diag = () => JSON.parse(JSON.stringify(S.diag)); window.pwaCodex.refreshLimits = refreshLimits;
 $('#send').onclick = send;
 $('#input').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } });
 $('#newChat').onclick = () => { conv.thread = null; localStorage.removeItem('pwa-codex-thread'); $('#msgs').textContent = ''; };
