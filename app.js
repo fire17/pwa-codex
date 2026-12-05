@@ -15,6 +15,7 @@ function show(name) {
   S.screen = name;
   for (const [k, sel] of Object.entries(SCREENS)) $(sel).hidden = k !== name;
   if (name === 'home') { renderHome(); if (S.signedIn && (!S.limits || Date.now() - S.limits.at > 60000)) refreshLimits(); }
+  if (name === 'welcome') { renderAccounts(); fetchCards(); }
   renderGates();
 }
 // iPhone: keep the visible view the size of the visual viewport (keyboard, rotation).
@@ -42,7 +43,7 @@ function renderSetup() {
   let text, busy = false;
   if (fail) text = fail[1] + ': ' + st[fail[0]].text;
   else if (run) { busy = true; text = run[0] === 'codex' && /\d+%/.test(st.codex.text || '') ? 'Installing Codex… ' + st.codex.text.match(/\d+%/)[0] : STEP_RUN[run[0]]; }
-  else if (S.stage === 'ready') text = S.signedIn ? '1 account' : 'Ready';
+  else if (S.stage === 'ready') { const k = A.list.filter((x) => x.signedIn).length; text = k ? k + (k === 1 ? ' account' : ' accounts') : 'Ready'; }
   else { busy = true; text = 'Preparing Linux…'; }
   $('#wstatusText').textContent = text; $('#wspin').hidden = !busy;
   const det = STEPS.map(([k, n]) => st[k] && st[k].state !== 'ok' && st[k].text ? n + ': ' + st[k].text : '').filter(Boolean);
@@ -59,7 +60,7 @@ function renderGates() {
 }
 function diag() {
   const d = S.diag;
-  const line = [S.codexVersion, `build ${BUILD}`, d.relay && `relay ${d.relay}`, d.disk && `disk ${d.disk}`, d.ram && `RAM ${d.ram} MiB`, S.vm && `turns ≤${turnCap()}`,
+  const line = [S.codexVersion, `build ${BUILD}`, d.relay && `relay ${d.relay}`, d.disk && `disk ${d.disk}`, d.ram && `RAM ${d.ram} MiB`, d.acct && `user ${d.acct}`, S.vm && `turns ≤${turnCap()}`,
     `COI ${self.crossOriginIsolated ? 'on' : 'off'}`, d.authBackup && `auth ${d.authBackup}`, d.boot && `boot ${d.boot} ms`,
     d.codexInstallMs && `codex ${d.codexFrom} ${(d.codexInstallMs / 1000).toFixed(1)} s`].filter(Boolean).join(' · ');
   $('#diag').textContent = line; $('#wversion').textContent = line; $('#homeVersion').textContent = line;
@@ -193,6 +194,7 @@ async function boot() {
   S.diag.boot = Math.round(performance.now() - t0); diag();
   step('linux', 'ok', 'Alpine ' + ready.stdout.trim());
   S.stage = 'linux';
+  try { await setupAccounts(); } catch (e) { S.diag.accountsError = String(e && e.message || e); A.ready = false; }
   await loadConvs();
   await runCodexStep();
   await restoreAuth();
@@ -204,7 +206,89 @@ async function boot() {
   else step('live', 'idle', S.liveOff ? 'off' : 'starts with the first chat');
 }
 window.pwaCodex = { sh: (cmd, o) => sh(cmd, o), get vm() { return S.vm; } };
-function sh(cmd, o = {}) { return S.vm.exec('sh', ['-c', cmd], { timeout: 60000, ...o }); }
+// ---------- accounts (Profile.java): one signed-in account = one real Linux user codex<N> (uid/gid 10000+N, /home/codex<N> 0700) ----------
+// Every process of an account runs as that user (unkernel's kwtty switches uid/gid like su: `user: 'codexN'`) under `umask 077`,
+// with HOME=/home/codexN, CODEX_HOME=$HOME/.codex, TMPDIR=$HOME/.tmp. Its tmux server, app-server, chats and files live in its home.
+// The list (n, email label, time) is in this origin's localStorage; no secrets. Root is used only to create users and to migrate.
+const A = (window.pwaAccounts = { list: [], cur: 0, info: {}, scan: { in: [], out: [] }, ready: false });
+const acctOf = (n) => (n ? { n, user: 'codex' + n, uid: 10000 + n, home: '/home/codex' + n, codexHome: '/home/codex' + n + '/.codex', work: '/home/codex' + n + '/work' } : null);
+const acct = () => (A.ready ? acctOf(A.cur) : null);
+const W = () => (acct() ? acct().work : '/home/user/work');
+const store = () => (acct() ? acct().home : '/home/user') + '/.pwa';
+function acctEnv(a = acct()) { return a ? { CODEX_HOME: a.codexHome, TMPDIR: a.home + '/.tmp', ...(a.n === A.cur && S.testEnv ? S.testEnv : {}) } : { ...(S.testEnv || {}) }; }
+function asOpts(o = {}, a = acct()) { if (o.user || !a) return o; return { cwd: a.home, ...o, user: a.user, env: { ...acctEnv(a), ...(o.env || {}) } }; }
+function sh(cmd, o = {}, a = acct()) { const as = !o.user && a; return S.vm.exec('sh', ['-c', as ? 'umask 077; ' + cmd : cmd], { timeout: 60000, ...asOpts(o, a) }); }
+function aexec(file, args = [], o = {}, a = acct()) { return a && !o.user ? S.vm.exec('sh', ['-c', 'umask 077; exec "$0" "$@"', file, ...args], asOpts(o, a)) : S.vm.exec(file, args, o); }
+function aspawn(file, args = [], o = {}, a = acct()) { return a && !o.user ? S.vm.spawn('sh', ['-c', 'umask 077; exec "$0" "$@"', file, ...args], asOpts(o, a)) : S.vm.spawn(file, args, o); }
+const ACCT_SH = [
+  'mk() { n=$1; U=codex$n; ID=$((10000+n)); H=/home/$U; mkdir -p /home; chmod 755 /home',
+  '  grep -q "^$U:" /etc/group || addgroup -g $ID $U >/dev/null 2>&1',
+  '  id -u $U >/dev/null 2>&1 || adduser -D -H -h $H -s /bin/sh -u $ID -G $U $U >/dev/null 2>&1',
+  '  [ -d $H ] || mkdir -p $H; [ "$(stat -c %u $H)" = "$ID" ] || chown -R $ID:$ID $H; chmod 700 $H',
+  '  for s in .codex work .tmp .pwa; do [ -d $H/$s ] || { mkdir -p $H/$s; chown $ID:$ID $H/$s; chmod 700 $H/$s; }; done',
+  '  [ "$(id -u $U 2>/dev/null)" = "$ID" ] && echo "MK_OK $n" || echo "MK_FAIL $n"; }',
+  // the single-user layout of earlier builds (/home/user/.codex, .pwa, work) moves into codex1, once; auth.json is moved, never read
+  'migrate() { for d in /home/codex[0-9]*; do [ -d "$d" ] && return 0; done; [ -d /home/user/.codex ] || [ -d /home/user/.pwa ] || return 0',
+  '  mk 1 >/dev/null; H=/home/codex1',
+  '  for s in .codex .pwa work; do [ -d /home/user/$s ] || continue; for f in /home/user/$s/* /home/user/$s/.[!.]*; do [ -e "$f" ] || continue; b=${f##*/}; [ -e "$H/$s/$b" ] || mv "$f" "$H/$s/$b"; done; done',
+  '  [ -f $H/.pwa/convs.json ] && sed -i "s#/home/user/#/home/codex1/#g" $H/.pwa/convs.json',
+  '  chown -R 10001:10001 $H; chmod 700 $H; echo MIGRATED; }',
+  'scan() { for d in /home/codex[0-9]*; do [ -d "$d" ] || continue; n=${d#/home/codex}; case $n in *[!0-9]*) continue;; esac; mk $n >/dev/null; if [ -s $d/.codex/auth.json ]; then echo "ACCT $n in"; else echo "ACCT $n out"; fi; done; }',
+].join('\n');
+function saveAccts() { try { localStorage.setItem('pwa-codex-accounts', JSON.stringify(A.list.map((x) => ({ n: x.n, label: x.label || '', createdAt: x.createdAt || 0 })))); localStorage.setItem('pwa-codex-cur', String(A.cur)); } catch {} }
+async function scanAccounts(ensure = []) {
+  const r = await sh(ACCT_SH + '\nmigrate; for n in ' + (ensure.map(Number).filter((n) => n > 0).join(' ') || ':') + '; do [ "$n" = : ] || mk $n >/dev/null; done; scan', { user: 'root', timeout: 180000 });
+  const sc = { in: [], out: [] };
+  for (const m of r.stdout.matchAll(/^ACCT (\d+) (in|out)$/gm)) sc[m[2]].push(Number(m[1]));
+  if (/MIGRATED/.test(r.stdout)) S.diag.accountsMigrated = true;
+  A.scan = sc; return sc;
+}
+async function ensureUser(n) { const r = await sh(ACCT_SH + '\nmk ' + Number(n), { user: 'root', timeout: 120000 }); if (!/MK_OK/.test(r.stdout)) throw new Error('could not create Linux user codex' + n + ': ' + (r.stdout + r.stderr).trim().slice(-200)); }
+async function setupAccounts() {
+  let saved = []; try { saved = JSON.parse(localStorage.getItem('pwa-codex-accounts') || '[]') || []; } catch {}
+  const sc = await scanAccounts(saved.map((x) => x.n));
+  const all = [...new Set([...sc.in, ...sc.out])];
+  A.list = saved.filter((x) => all.includes(x.n));
+  for (const n of sc.in) if (!A.list.some((x) => x.n === n)) A.list.push({ n, label: '', createdAt: Date.now() });
+  for (const x of A.list) x.signedIn = sc.in.includes(x.n);
+  let cur = 0; try { cur = Number(localStorage.getItem('pwa-codex-cur')) || 0; } catch {}
+  if (!all.includes(cur)) cur = sc.in[0] || sc.out[0] || 1;
+  if (!all.includes(cur)) await ensureUser(cur);
+  A.cur = cur; A.ready = true; saveAccts();
+  for (const x of A.list) if (!x.signedIn) { if (await restoreAuth(x.n)) x.signedIn = true; }
+  if (!A.list.some((x) => x.n === cur) && await restoreAuth(cur)) A.list.push({ n: cur, label: '', createdAt: Date.now(), signedIn: true });
+  S.diag.accounts = A.list.length; S.diag.acct = 'codex' + cur;
+  renderAccounts();
+}
+// Add account: a fresh (or unused, signed-out) codex<N>; the same sign-in flow then runs as that user
+async function pendingAccount() {
+  const sc = await scanAccounts();
+  const free = sc.out.filter((n) => !A.list.some((x) => x.n === n && x.signedIn)).sort((a, b) => a - b);
+  if (free.length) return free[0];
+  const n = Math.max(0, ...sc.in, ...sc.out, ...A.list.map((x) => x.n)) + 1; await ensureUser(n); return n;
+}
+async function addAccount() { const n = acct() && !S.signedIn ? A.cur : await pendingAccount(); if (!(await switchAccount(n))) return null; S.autoHomed = false; return n; }
+async function switchAccount(n, force) {
+  n = Number(n); if (!n) return false;
+  if (n === A.cur && A.ready) return true;
+  const running = C.list.filter((c) => c.state === 'running' || c.state === 'waiting');
+  if (running.length && !force) return new Promise((res) => sheet(`Stop ${running.length} running chat${running.length > 1 ? 's' : ''} and switch account?`, ['Stop and switch', 'Stay here'], async (i) => res(i === 0 ? await switchAccount(n, true) : false)));
+  for (const c of running) { dropWaiter(c); if (!stopTurn(c)) stopTui(c); c.state = 'idle'; }
+  if (S.login) { try { S.login.kill('KILL'); } catch {} S.login = null; } loginUi('idle', '');
+  if (TT.pty) { const p = TT.pty; TT.pty = null; try { p.close(); } catch {} }
+  clearTimeout(saveTimer); await (saveChain = saveChain.then(flushConvs).catch(() => {}));
+  await stopLive();
+  T.clear(); TM.ready = false; TM.busy = null; TM.holder = null;
+  C.list = []; C.cur = null; C.loaded = false; RUN.active = 0; RUN.waiters.length = 0;
+  await ensureUser(n);
+  A.cur = n; saveAccts(); S.diag.acct = 'codex' + n;
+  const inf = A.info[n]; S.account = (inf && inf.acct) || null; S.limits = inf && inf.snap ? { snap: inf.snap, at: 0 } : null; limitPlaceholders();
+  await loadConvs(); await restoreAuth(n); await refreshLogin();
+  if (ENGINE === 'tui') ensureTmux();
+  renderAccounts(); diag();
+  return true;
+}
+async function openAccount(n) { if (await switchAccount(n)) show(S.signedIn ? 'home' : 'welcome'); }
 // exec's `timeout` only covers reaching the guest; this also kills the command itself after `ms`.
 async function shT(cmd, ms, o = {}) {
   const ac = new AbortController(); const t = setTimeout(() => ac.abort(), ms);
@@ -295,12 +379,14 @@ async function codexReady() {
 
 // ---------- sign in with ChatGPT ----------
 async function refreshLogin() {
-  const r = await S.vm.exec('codex', ['login', 'status']).catch((e) => ({ exitCode: 1, stdout: String(e) }));
+  const r = await aexec('codex', ['login', 'status']).catch((e) => ({ exitCode: 1, stdout: String(e) }));
   const was = S.signedIn;
   S.signedIn = r.exitCode === 0;
+  const me = acct();
+  if (me) { let e = A.list.find((x) => x.n === me.n); if (S.signedIn && !e) A.list.push((e = { n: me.n, label: '', createdAt: Date.now() })); if (e) e.signedIn = S.signedIn; saveAccts(); }
   step('account', S.signedIn ? 'ok' : 'idle', S.signedIn ? (r.stdout + r.stderr).trim().split('\n').pop() : 'not signed in');
-  $('#signinCard').hidden = S.signedIn; $('#acctCard').hidden = !S.signedIn;
-  $('#subtitle').textContent = S.signedIn ? 'Your accounts' : 'Codex, running on your phone.';
+  $('#subtitle').textContent = A.list.some((x) => x.signedIn) ? 'Your accounts' : 'Codex, running on your phone.';
+  if (['idle', 'done', undefined].includes(S.loginPhase)) loginUi(S.loginPhase || 'idle');
   renderAccount();
   if (S.signedIn) { refreshLimits(); backupAuth(); }
   if (S.signedIn && was === false) notify('Signed in to Codex', 'You can go back to PWA Codex now.');
@@ -318,16 +404,65 @@ function parseAccount(acctMsg, rlMsg) {
   return { email: str(a && a.email), name: str(a && (a.name || a.displayName)), plan: str(a && a.planType) || str(snap && snap.planType),
     userId: str(a && (a.userId || a.id)) || str(acctMsg && acctMsg.result && acctMsg.result.userId) };
 }
+const capw = (s) => (s ? s[0].toUpperCase() + s.slice(1) : '');
+const cardTitle = (a, x) => (a && (a.email || a.name)) || (x && x.label) || 'ChatGPT account';
+const cardMeta = (a, x, lim, signedIn = true) => (!signedIn ? 'Signed out · tap to sign in' : a && a.plan ? capw(a.plan) + ' plan' : lim ? 'limits unavailable' : 'Checking…');
 function renderAccount() {   // APK home header: one name line (22sp) + one account line (14sp) only when it adds something
   const a = S.account || {};
-  const cap = (s) => (s ? s[0].toUpperCase() + s.slice(1) : '');
-  const title = a.email || a.name || 'ChatGPT account';
+  const x = A.list.find((y) => y.n === A.cur);
+  const title = cardTitle(a, x);
   const key = a.userId || a.email || title;   // Avatar.initials: color from userId, else email (Avatar.java:232)
-  avatar($('#acctPic'), title, 40, key); avatar($('#homePic'), title, 36, key);
-  $('#acctName').textContent = title; $('#homeName').textContent = title;
-  $('#acctMeta').textContent = a.plan ? cap(a.plan) + ' plan' : S.limits ? 'limits unavailable' : 'Checking…';
-  const line = [a.plan && cap(a.plan) + ' plan', a.name && a.email ? a.name : ''].filter(Boolean).join(' · ');
+  avatar($('#homePic'), title, 36, key);
+  $('#homeName').textContent = title;
+  const line = [a.plan && capw(a.plan) + ' plan', a.name && a.email ? a.name : ''].filter(Boolean).join(' · ');
   $('#homeAccount').textContent = line; $('#homeAccount').hidden = !line;
+  if (x && a.email && x.label !== a.email && !S.noLabel) { x.label = a.email; saveAccts(); }
+  if (A.ready) A.info[A.cur] = { ...(A.info[A.cur] || {}), acct: S.account, snap: S.limits && S.limits.snap, lim: !!S.limits };
+  renderAccounts();
+}
+function miniBars(box, snap) {
+  box.textContent = '';
+  [[snap && snap.primary, '5h'], [snap && snap.secondary, 'Week']].forEach(([w, label]) => {
+    const f = fmtWindow(w, label); if (!f) return;
+    const m = document.createElement('div'); m.className = 'mini';
+    m.innerHTML = '<span class="l"></span><span class="bar"><i></i></span><span class="p"></span>';
+    m.querySelector('.l').textContent = label; m.querySelector('.p').textContent = f.used + '%';
+    const mb = m.querySelector('i'); mb.style.width = Math.min(100, f.used) + '%'; mb.style.background = barColor(f.used);
+    box.appendChild(m);
+  });
+}
+function renderAccounts() {
+  const box = $('#accts'); if (!box) return;
+  box.textContent = '';
+  for (const x of A.list) {
+    const inf = A.info[x.n] || {};
+    const c = document.createElement('button'); c.className = 'acard'; c.dataset.n = x.n; c.dataset.cur = x.n === A.cur ? '1' : '';
+    c.innerHTML = '<div class="hrow" style="gap:0"><span class="avatar av40"></span><div style="flex:1;min-width:0"><div class="nm"></div><div class="mt"></div></div></div><div class="bars"></div>';
+    const title = cardTitle(inf.acct, x);
+    acctPic(c.querySelector('.avatar'), x.n, title, 40, (inf.acct && (inf.acct.userId || inf.acct.email)) || title);
+    c.querySelector('.nm').textContent = title;
+    c.querySelector('.mt').textContent = cardMeta(inf.acct, x, inf.lim, x.signedIn !== false) + (A.list.length > 1 ? ' · ' + 'codex' + x.n : '');
+    miniBars(c.querySelector('.bars'), inf.snap);
+    c.onclick = () => openAccount(x.n);
+    box.appendChild(c);
+  }
+  const nIn = A.list.filter((x) => x.signedIn).length;
+  $('#subtitle').textContent = nIn ? 'Your accounts' : 'Codex, running on your phone.';
+}
+function acctPic(el, n, title, px, key) { avatar(el, title, px, key); }
+// cards of the other accounts: account/read + rate limits through a short app-server run AS that account (never the current one's files)
+async function fetchCards() {
+  if (S.cardsBusy || !A.ready || Date.now() - (S.cardsAt || 0) < 60000) return; S.cardsBusy = true; S.cardsAt = Date.now();
+  try {
+    for (const x of A.list) {
+      if (x.n === A.cur || !x.signedIn) continue;
+      const r = await appServer([['acct', 'account/read', {}], ['rl', 'account/rateLimits/read', { excludeResetCreditDetails: true }]], 60000, acctOf(x.n)).catch(() => null);
+      if (!r) continue;
+      A.info[x.n] = { acct: parseAccount(r.acct, r.rl), snap: r.rl && r.rl.result && r.rl.result.rateLimits, lim: true };
+      if (A.info[x.n].acct.email && x.label !== A.info[x.n].acct.email) { x.label = A.info[x.n].acct.email; saveAccts(); }
+      renderAccounts();
+    }
+  } finally { S.cardsBusy = false; }
 }
 
 // ---------- auth backup: ~/.codex/auth.json mirrored to this origin's IndexedDB (never logged or shown) ----------
@@ -337,26 +472,30 @@ function kv(mode, fn) {
     o.onerror = () => rej(o.error);
     o.onsuccess = () => { const tx = o.result.transaction('kv', mode); const r = fn(tx.objectStore('kv')); tx.oncomplete = () => res(r && r.result); tx.onerror = () => rej(tx.error); }; });
 }
+// per account: key auth.json#<N> (the single backup of earlier builds, 'auth.json', belongs to codex1); read and written as that user
 async function backupAuth() {
-  try { const r = await S.vm.exec('cat', ['/home/user/.codex/auth.json'], { encoding: 'buffer' });
-    if (r.exitCode === 0 && r.stdout.length > 10) { await kv('readwrite', (st) => st.put(r.stdout, 'auth.json')); S.diag.authBackup = 'saved'; } } catch {}
+  const a = acct(); if (!a || S.testEnv) return;
+  try { const r = await aexec('cat', [a.codexHome + '/auth.json'], { encoding: 'buffer' });
+    if (r.exitCode === 0 && r.stdout.length > 10) { await kv('readwrite', (st) => st.put(r.stdout, 'auth.json#' + a.n)); S.diag.authBackup = 'saved'; } } catch {}
 }
-async function restoreAuth() {
+async function restoreAuth(n = A.cur) {
+  const a = acctOf(n); if (!a || !A.ready) return false;
   try {
-    const have = await S.vm.exec('sh', ['-c', 'test -s /home/user/.codex/auth.json && echo Y']);
+    const have = await sh('test -s "$CODEX_HOME/auth.json" && echo Y', { env: { CODEX_HOME: a.codexHome } }, a);
     if (have.stdout.includes('Y')) return false;
-    const b = await kv('readonly', (st) => st.get('auth.json'));
+    let b = await kv('readonly', (st) => st.get('auth.json#' + n));
+    if ((!b || !b.length) && n === 1) b = await kv('readonly', (st) => st.get('auth.json'));
     if (!b || !b.length) return false;
-    const p = await S.vm.spawn('sh', ['-c', 'umask 077; mkdir -p /home/user/.codex && cat > /home/user/.codex/auth.json'], { pty: false });
+    const p = await aspawn('sh', ['-c', 'mkdir -p "$CODEX_HOME" && cat > "$CODEX_HOME/auth.json"'], { pty: false, env: { CODEX_HOME: a.codexHome } }, a);
     p.stdout.cancel(); p.stderr.cancel(); const w = p.stdin.getWriter(); await w.write(b); await w.close(); await p.ended;
     await syncDisk(); S.diag.authBackup = 'restored'; return true;
   } catch { return false; }
 }
-async function forgetAuth() { try { await kv('readwrite', (st) => st.delete('auth.json')); } catch {} }
+async function forgetAuth() { try { const n = A.cur; await kv('readwrite', (st) => { st.delete('auth.json#' + n); return n === 1 ? st.delete('auth.json') : null; }); } catch {} }
 
 // ---------- codex app-server (JSON-RPC, one object per line, over stdio) ----------
-async function appServer(calls, timeoutMs = 60000) {
-  const p = await S.vm.spawn('codex', ['app-server'], { pty: false });
+async function appServer(calls, timeoutMs = 60000, a = acct()) {
+  const p = await aspawn('codex', ['app-server'], { pty: false }, a);
   const w = p.stdin.getWriter(); p.stderr.cancel().catch(() => {});
   const rd = p.stdout.pipeThrough(new TextDecoderStream()).getReader();
   const pending = new Map(); let buf = '', id = 0;
@@ -497,7 +636,6 @@ async function refreshLimits() {
     renderAccount();
     const rows = [fmtWindow(snap && snap.primary, '5-hour'), fmtWindow(snap && snap.secondary, 'Weekly')].filter(Boolean);
     const box = $('#limitsBody'); box.textContent = '';
-    const mini = $('#acctBars'); mini.textContent = '';
     if (!rows.length) { limitPlaceholders(); box.appendChild(Object.assign(document.createElement('div'), { className: 'ld', textContent: r.rl && r.rl.error ? "Couldn't read limits: " + oneLine(r.rl.error.message, 120) : 'No limit data reported.' })); }
     else box.textContent = '';
     rows.forEach((w, i) => {
@@ -507,12 +645,8 @@ async function refreshLimits() {
       if (w.reset) d.querySelector('.ld').textContent = w.reset;
       const bar = d.querySelector('i'); bar.style.width = Math.min(100, w.used) + '%'; bar.style.background = barColor(w.used);
       box.appendChild(d);
-      const m = document.createElement('div'); m.className = 'mini';
-      m.innerHTML = '<span class="l"></span><span class="bar"><i></i></span><span class="p"></span>';
-      m.querySelector('.l').textContent = i ? 'Week' : '5h'; m.querySelector('.p').textContent = w.used + '%';
-      const mb = m.querySelector('i'); mb.style.width = Math.min(100, w.used) + '%'; mb.style.background = barColor(w.used);
-      mini.appendChild(m);
     });
+    renderAccount();
     $('#limitsUpdated').textContent = 'As of ' + new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
   } catch (e) { limitPlaceholders(); $('#limitsBody').appendChild(Object.assign(document.createElement('div'), { className: 'ld', textContent: "Couldn't read limits: " + (e && e.message || e) })); $('#limitsUpdated').textContent = ''; }
   finally { S.limitsBusy = false; $('#limitsRefresh').disabled = false; $('#limitsRefresh').textContent = 'Refresh'; }
@@ -544,8 +678,9 @@ function loginUi(phase, msg) {
   $('#finish').disabled = phase === 'completing';
   $('#pasteBox').hidden = !S.showManual || !['waiting', 'back'].includes(phase);
   $('#authLink').hidden = !(['waiting', 'back'].includes(phase) && S.authUrl);
-  $('#signin').textContent = phase === 'expired' ? 'Sign-in expired — tap to restart' : ['waiting', 'back', 'completing'].includes(phase) ? 'Start over' : 'Sign in with ChatGPT';
-  $('#signin').className = 'pill big' + (['waiting', 'back', 'completing'].includes(phase) ? '' : ' primary');
+  const add = S.signedIn && !['waiting', 'back', 'completing', 'expired', 'intro'].includes(phase);
+  $('#signin').textContent = add ? '+ Add account' : phase === 'expired' ? 'Sign-in expired — tap to restart' : ['waiting', 'back', 'completing'].includes(phase) ? 'Start over' : 'Sign in with ChatGPT';
+  $('#signin').className = 'pill big' + (add || ['waiting', 'back', 'completing'].includes(phase) ? '' : ' primary');
   $('#loginStatus').textContent = LOGIN_STATUS[phase] || '';
   $('#loginStatus').dataset.phase = phase;
   if (msg !== undefined) $('#loginMsg').textContent = msg;
@@ -557,7 +692,7 @@ async function signIn(deviceAuth) {
   S.authUrl = null; S.loginGen = (S.loginGen || 0) + 1; const gen = S.loginGen;
   $('#loginOut').textContent = 'Starting sign-in…'; loginUi('starting', '');
   keepAlive();
-  const pty = (S.login = await S.vm.spawn('codex', deviceAuth ? ['login', '--device-auth'] : ['login'], { cols: 400, rows: 40 }));
+  const pty = (S.login = await aspawn('codex', deviceAuth ? ['login', '--device-auth'] : ['login'], { cols: 400, rows: 40 }));
   S.loginPid = pty.pid;
   const rd = pty.output.getReader(); const dec = new TextDecoder(); let text = '';
   (async () => {
@@ -590,7 +725,7 @@ async function signIn(deviceAuth) {
 // Is the login process still alive in the guest? (iOS may have killed the tab or the worker.)
 async function loginAlive() {
   if (!S.login || !S.loginPid) return false;
-  try { const r = await S.vm.exec('sh', ['-c', `kill -0 ${Number(S.loginPid)} 2>/dev/null && echo up`], { timeout: 10000 }); return r.stdout.includes('up'); }
+  try { const r = await sh(`kill -0 ${Number(S.loginPid)} 2>/dev/null && echo up`, { timeout: 10000 }); return r.stdout.includes('up'); }
   catch { return false; }
 }
 // Accepts the full callback URL, a partial URL, a "code=…&state=…" fragment, or the bare code.
@@ -662,7 +797,6 @@ window.pwaCodex.forwardCallback = forwardCallback; window.pwaCodex.loginState = 
 // ---------- conversations: home list + one Codex process per running chat (Mobile Codex parity) ----------
 // Saved on the data disk: ~/.pwa/convs.json (list + state) and ~/.pwa/c/<id>.json (that chat's items).
 // States: running (a codex process works on it) · idle · done (finished while you were elsewhere) · error.
-const STORE = '/home/user/.pwa';
 const C = (window.pwaConvs = { list: [], loaded: false, cur: null, procs: new Map(), models: [] });
 const oneLine = (s, n = 60) => { s = String(s || '').replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n - 1) + '…' : s; };
 function ago(t) {   // DateUtils.getRelativeTimeSpanString(…, MINUTE_IN_MILLIS) as in Ui.ago
@@ -683,7 +817,7 @@ function newConvObj(o = {}) {
     state: 'idle', closed: false, createdAt: now, lastAt: now, preview: '', error: '', model: null, effort: null, items: [], dirty: true };
 }
 async function writeGuest(path, text) {
-  const p = await S.vm.spawn('sh', ['-c', 'mkdir -p "${1%/*}" && cat > "$1.tmp" && mv "$1.tmp" "$1"', 'sh', path], { pty: false });
+  const p = await aspawn('sh', ['-c', 'mkdir -p "${1%/*}" && cat > "$1.tmp" && mv "$1.tmp" "$1"', 'sh', path], { pty: false });
   p.stdout.cancel().catch(() => {}); p.stderr.cancel().catch(() => {});
   const w = p.stdin.getWriter(); await w.write(new TextEncoder().encode(text)); await w.close();
   const e = await p.ended; if (e && e.code) throw new Error('write ' + path + ' exit ' + e.code);
@@ -694,8 +828,8 @@ async function flushConvs() {
   const meta = C.list.map((c) => ({ id: c.id, title: c.title, sessionId: c.sessionId || null, state: c.state, closed: !!c.closed,
     createdAt: c.createdAt, lastAt: c.lastAt, preview: c.preview || '', error: c.error || '', model: c.model || null, effort: c.effort || null, collapsed: !!c.collapsed,
     engine: c.engine || null, rollout: c.rollout || null, rollOff: c.rollOff || 0, seenTs: c.seenTs || null }));
-  for (const c of C.list) if (c.dirty && c.items) { c.dirty = false; await writeGuest(`${STORE}/c/${c.id}.json`, JSON.stringify(c.items.slice(-500))); }
-  await writeGuest(STORE + '/convs.json', JSON.stringify({ v: 1, convs: meta }));
+  for (const c of C.list) if (c.dirty && c.items) { c.dirty = false; await writeGuest(`${store()}/c/${c.id}.json`, JSON.stringify(c.items.slice(-500))); }
+  await writeGuest(store() + '/convs.json', JSON.stringify({ v: 1, convs: meta }));
   await sh('sync').catch(() => {}); await syncDisk(); S.diag.convSaved = new Date().toISOString();
 }
 function saveConvs(delay = 300) {
@@ -703,7 +837,7 @@ function saveConvs(delay = 300) {
   saveTimer = setTimeout(() => { saveChain = saveChain.then(flushConvs).catch((e) => { S.diag.convSaveError = String(e && e.message || e); }); }, delay);
 }
 async function loadConvs() {
-  const r = await sh(`cat ${STORE}/convs.json 2>/dev/null`).catch(() => ({ stdout: '' }));
+  const r = await sh(`cat ${store()}/convs.json 2>/dev/null`).catch(() => ({ stdout: '' }));
   let j = null; try { j = JSON.parse(r.stdout); } catch {}
   C.list = ((j && j.convs) || []).filter((c) => c && /^[a-z0-9]{4,40}$/.test(c.id)).map((c) => ({ ...c, items: null, dirty: false }));
   let changed = false;
@@ -717,7 +851,7 @@ async function loadConvs() {
 }
 async function loadItems(c) {
   if (c.items) return;
-  const r = await sh(`cat ${STORE}/c/${c.id}.json 2>/dev/null`).catch(() => ({ stdout: '' }));
+  const r = await sh(`cat ${store()}/c/${c.id}.json 2>/dev/null`).catch(() => ({ stdout: '' }));
   let items = []; try { items = JSON.parse(r.stdout) || []; } catch {}
   if (!c.items) c.items = items;
 }
@@ -897,7 +1031,7 @@ async function runTurn(c, text) {
   args.push(text);
   let end = null, err = '';
   try {
-    const p = await S.vm.spawn('codex', args, { pty: false, cwd: '/home/user/work', ...(S.testEnv ? { env: S.testEnv } : {}) });
+    const p = await aspawn('codex', args, { pty: false, cwd: W() });
     C.procs.set(c.id, p); c.pid = p.pid;
     p.stdin.getWriter().close().catch(() => {});
     const errP = new Response(p.stderr).text().catch(() => '');
@@ -977,9 +1111,16 @@ window.pwaCodex.show = (n) => show(n);
 // CI only: a dummy key + scratch CODEX_HOME for turns (never a real login), and a direct turn without the UI gate.
 window.pwaCodex.setTestEnv = (env) => { S.testEnv = env; };
 window.pwaCodex.parseAccount = (a, r) => parseAccount(a, r);
-window.pwaCodex.accountForTest = (acct) => { const keep = S.account; S.account = acct; renderAccount();
-  const out = { name: $('#homeName').textContent, line: $('#homeAccount').hidden ? '' : $('#homeAccount').textContent, card: $('#acctName').textContent, meta: $('#acctMeta').textContent, initials: $('#homePic').textContent };
-  S.account = keep; renderAccount(); return out; };
+window.pwaCodex.accountForTest = (ac) => { const keep = S.account, ki = A.info[A.cur]; S.noLabel = true; S.account = ac; renderAccount(); S.noLabel = false;
+  const out = { name: $('#homeName').textContent, line: $('#homeAccount').hidden ? '' : $('#homeAccount').textContent, card: cardTitle(ac), meta: cardMeta(ac, null, S.limits), initials: $('#homePic').textContent };
+  S.account = keep; if (ki) A.info[A.cur] = ki; else delete A.info[A.cur]; renderAccount(); return out; };
+window.pwaCodex.accounts = () => ({ cur: A.cur, ready: A.ready, list: A.list.map((x) => ({ ...x, user: 'codex' + x.n, uid: 10000 + x.n })), scan: A.scan, home: acct() && acct().home });
+window.pwaCodex.acctHome = () => (acct() ? acct().home : '/home/user');
+window.pwaCodex.addAccount = () => addAccount();
+window.pwaCodex.ensureUser = (n) => ensureUser(n);
+window.pwaCodex.switchAccount = (n, force) => switchAccount(n, force);
+window.pwaCodex.ash = (n, cmd, o = {}) => sh(cmd, { timeout: 120000, ...o }, acctOf(n));
+window.pwaCodex.setAccountInfo = (n, inf) => { A.info[n] = { ...(A.info[n] || {}), ...inf }; renderAccounts(); };   // CI screenshot only (demo bars)
 window.pwaCodex.turnCap = () => ({ cap: turnCap(), ram: S.vm && S.vm.memoryMiB, active: RUN.active, waiting: RUN.waiters.length });
 window.pwaCodex.items = async (id) => { const c = C.list.find((x) => x.id === id); if (!c) return []; await loadItems(c); return c.items.map((x) => ({ c: x.c, t: String(x.t).slice(0, 400), ...(x.h ? { h: x.h } : {}), ...(x.d ? { d: String(x.d).slice(-400) } : {}) })); };
 window.pwaCodex.humanError = (s) => humanError(s);
@@ -989,9 +1130,10 @@ window.pwaCodex.flushConvs = () => { clearTimeout(saveTimer); return (saveChain 
 // ---------- tmux (Android TmuxEngine): one tmux session per account ("mc"), one window per conversation ----------
 // tmux 3.7c + libevent + ncurses come from apk files mirrored in this site (sha256-pinned in build.json), installed
 // once into the persistent disk with apk (Alpine's signatures checked). No relay needed.
-const TMUX_SOCK = '/tmp/mc-tmux.sock', TMUX_CONF = '/etc/mc-tmux.conf', TSESS = 'mc';
+const TMUX_CONF = '/etc/mc-tmux.conf', TSESS = 'mc';
+const tsock = () => (acct() ? acct().home : '/tmp') + '/.mc-tmux.sock';   // each account: its own tmux server + session, socket in its 0700 home
 const TM = (window.pwaTmux = { ready: false, error: '', busy: null, holder: null, noDaemon: null });
-const tmux = (args) => 'tmux -S ' + TMUX_SOCK + ' ' + args;
+const tmux = (args) => 'tmux -S ' + tsock() + ' ' + args;
 const q = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
 async function tmuxInstalled() { const r = await shT('command -v tmux >/dev/null && tmux -V', 10000); return r.exitCode === 0 && /tmux/.test(r.stdout) ? r.stdout.trim() : ''; }
 async function writeGuestBytes(path, bytes, user) {
@@ -1036,12 +1178,12 @@ async function ensureTmux() {
       if (TM.noDaemon == null) { const h = await shT('codex --help 2>&1', 15000); TM.noDaemon = /--no-daemon/.test(h.stdout); }
       if (!(await tmuxAlive())) {
         // The server stays in the foreground of a held process (-D), as Android's holder does.
-        await sh('rm -f ' + TMUX_SOCK);
-        TM.holder = await S.vm.spawn('sh', ['-c', 'unset NO_COLOR; exec tmux -S ' + TMUX_SOCK + ' -f ' + TMUX_CONF + ' -D'], { pty: false, env: { TERM: 'xterm-256color' } });
+        await sh('rm -f ' + tsock());
+        TM.holder = await aspawn('sh', ['-c', 'unset NO_COLOR; exec tmux -S ' + tsock() + ' -f ' + TMUX_CONF + ' -D'], { pty: false, env: { TERM: 'xterm-256color' } });
         TM.holder.stdout.cancel().catch(() => {}); TM.holder.stderr.cancel().catch(() => {});
-        TM.holder.ended.then(() => { TM.ready = false; }).catch(() => { TM.ready = false; });
-        for (let i = 0; i < 40; i++) { if ((await shT('test -S ' + TMUX_SOCK + ' && echo up', 5000)).stdout.includes('up')) break; await new Promise((r) => setTimeout(r, 150)); }
-        const r = await sh(tmux(`new-session -d -s ${TSESS} -n main -x 100 -y 40 -c /home/user/work`) + '; echo rc=$?');
+        const hn = A.cur; TM.holder.ended.then(() => { if (A.cur === hn) TM.ready = false; }).catch(() => { if (A.cur === hn) TM.ready = false; });
+        for (let i = 0; i < 40; i++) { if ((await shT('test -S ' + tsock() + ' && echo up', 5000)).stdout.includes('up')) break; await new Promise((r) => setTimeout(r, 150)); }
+        const r = await sh(tmux(`new-session -d -s ${TSESS} -n main -x 100 -y 40 -c ${W()}`) + '; echo rc=$?');
         if (!(await tmuxAlive())) throw new Error('tmux server did not start: ' + r.stdout.trim());
       }
       TM.ready = true; TM.error = '';
@@ -1065,9 +1207,9 @@ function tstate(c) { let t = T.get(c.id); if (!t) T.set(c.id, (t = { ready: fals
 function codexTuiCmd(c) {
   if (liveOn(c) && L.caps && L.caps.remote) {   // a client of the account's app-server: same thread, same live events as the chat
     const rs = 'resume ' + q(c.sessionId);
-    return 'unset NO_COLOR; cd /home/user/work 2>/dev/null; exec codex ' + (L.caps.resumeRemote ? rs + ' --remote ' + L.remoteUrl : '--remote ' + L.remoteUrl + ' ' + rs);
+    return 'unset NO_COLOR; cd "$HOME/work" 2>/dev/null; exec codex ' + (L.caps.resumeRemote ? rs + ' --remote ' + L.remoteUrl : '--remote ' + L.remoteUrl + ' ' + rs);
   }
-  let s = 'unset NO_COLOR; cd /home/user/work 2>/dev/null; exec codex';
+  let s = 'unset NO_COLOR; cd "$HOME/work" 2>/dev/null; exec codex';
   if (c.sessionId) s += ' resume ' + q(c.sessionId);
   if (TM.noDaemon) s += ' --no-daemon';
   if (c.model) s += ' -m ' + q(c.model);
@@ -1086,7 +1228,7 @@ async function launchTui(c) {
     const env = Object.entries(S.testEnv || {}).map(([k, v]) => '-e ' + q(k + '=' + v)).join(' ');
     const cmd = q(codexTuiCmd(c));
     const r = await sh(tmux(`list-windows -t ${TSESS} -F '#{window_name}'`) + ` | grep -qx c${c.id} && ` +
-      tmux(`respawn-window -k ${env} -t ${win(c)} ${cmd}`) + ' || ' + tmux(`new-window -d ${env} -t ${TSESS}: -n c${c.id} -c /home/user/work ${cmd}`) + '; echo rc=$?');
+      tmux(`respawn-window -k ${env} -t ${win(c)} ${cmd}`) + ' || ' + tmux(`new-window -d ${env} -t ${TSESS}: -n c${c.id} -c ${W()} ${cmd}`) + '; echo rc=$?');
     if (!/rc=0/.test(r.stdout)) throw new Error("Couldn't start Codex: " + (r.stdout + r.stderr).trim());
     c.engine = 'tui'; saveConvs();
   })().finally(() => { t.starting = null; });
@@ -1135,7 +1277,7 @@ async function tuiAlive(c) {
 async function pasteTui(c, text) {
   const w = win(c);
   if (text.startsWith('/') && !text.includes('\n')) { await sh(tmux(`send-keys -t ${w} -l ${q(text)}`) + ' && sleep 0.3 && ' + tmux(`send-keys -t ${w} Enter`)); return; }
-  const p = await S.vm.spawn('sh', ['-c', tmux(`load-buffer -b in${c.id} -`) + ' && ' + tmux(`paste-buffer -p -d -b in${c.id} -t ${w}`) + ' && sleep 0.4 && ' + tmux(`send-keys -t ${w} Enter`)], { pty: false });
+  const p = await aspawn('sh', ['-c', tmux(`load-buffer -b in${c.id} -`) + ' && ' + tmux(`paste-buffer -p -d -b in${c.id} -t ${w}`) + ' && sleep 0.4 && ' + tmux(`send-keys -t ${w} Enter`)], { pty: false });
   p.stdout.cancel().catch(() => {}); p.stderr.cancel().catch(() => {});
   const wr = p.stdin.getWriter(); await wr.write(new TextEncoder().encode(text)); await wr.close(); await p.ended;
 }
@@ -1213,7 +1355,7 @@ function autoAnswerTui(c, t) {   // TmuxEngine.autoAnswer: first-run screens swa
 async function discoverRollout(c, t) {
   if (t.rollout || Date.now() - (t.lastDisc || 0) < 2000) return;
   t.lastDisc = Date.now();
-  const home = (S.testEnv && S.testEnv.CODEX_HOME) || '/home/user/.codex';
+  const home = (S.testEnv && S.testEnv.CODEX_HOME) || (acct() ? acct().codexHome : '/home/user/.codex');
   const list = async (f) => (await shT(`find ${q(home + '/sessions')} -name ${q('rollout-*' + f + '*.jsonl')} -exec stat -c '%Y %n' {} + 2>/dev/null | sort -rn | head -40`, 10000)).stdout
     .split('\n').map((x) => x.trim()).filter((x) => x.endsWith('.jsonl')).map((x) => [Number(x.slice(0, x.indexOf(' '))), x.slice(x.indexOf(' ') + 1)]);
   const sid = c.sessionId || ((/session(?: id)?:?\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(t.pane) || [])[1]);
@@ -1232,7 +1374,7 @@ function setRollout(c, t, p) {
 }
 async function readRollout(c, t) {
   if (!t.rollout) return;
-  const r = await S.vm.exec('tail', ['-c', '+' + (t.off + 1), t.rollout], { encoding: 'buffer', timeout: 15000 }).catch(() => null);
+  const r = await aexec('tail', ['-c', '+' + (t.off + 1), t.rollout], { encoding: 'buffer', timeout: 15000 }).catch(() => null);
   if (!r || r.exitCode !== 0 || !r.stdout.length) return;
   t.off += r.stdout.length; c.rollOff = t.off;
   t.buf += new TextDecoder().decode(r.stdout);
@@ -1298,7 +1440,7 @@ function turnDone(c) {
 // file changes, errors) reaches the chat as it is produced, and the Terminal shows the same conversation.
 // The rollout file stays the fallback (and cold history) when the live server is unavailable.
 const L = (window.pwaLive = { srv: null, rpc: null, home: null, ok: false, busy: null, error: '', caps: null, threads: new Map(), counts: {}, srvErr: '' });
-const liveHome = () => (S.testEnv && S.testEnv.CODEX_HOME) || '/home/user/.codex';
+const liveHome = () => (S.testEnv && S.testEnv.CODEX_HOME) || (acct() ? acct().codexHome : '/home/user/.codex');
 const liveEnv = () => (S.testEnv ? { ...S.testEnv } : undefined);
 async function liveCaps() {
   if (L.caps) return L.caps;
@@ -1319,7 +1461,7 @@ const LIVE_PORT = 4590;   // only when this codex has no `app-server proxy`: ws:
 async function liveClient(name) {
   let p;
   if (L.transport === 'tcp') { const s = await S.vm.connect(LIVE_PORT); p = { stdin: s.writable, stdout: s.readable, kill: () => { try { s.close(); } catch {} } }; }
-  else p = await S.vm.spawn('codex', ['app-server', 'proxy'], { pty: false, ...(liveEnv() ? { env: liveEnv() } : {}) });
+  else p = await aspawn('codex', ['app-server', 'proxy'], { pty: false, ...(liveEnv() ? { env: liveEnv() } : {}) });
   const rpc = new WsRpc(p, name);
   try { await withTimeout(rpc.init(), 30000); } catch (e) { const err = await Promise.race([rpc.errP, new Promise((r) => setTimeout(() => r(''), 1000))]); rpc.close(); throw new Error(String(e.message || e) + (err ? ' | ' + oneLine(err, 200) : '')); }
   return rpc;
@@ -1328,7 +1470,7 @@ async function startLiveServer(home, tr) {
   L.transport = tr; L.srvErr = '';
   L.remoteUrl = tr === 'unix' ? 'unix://' : 'ws://127.0.0.1:' + LIVE_PORT;
   const sock = home + '/app-server-control/app-server-control.sock';
-  const srv = (L.srv = await S.vm.spawn('sh', ['-c', 'umask 077; mkdir -p "$CODEX_HOME"; exec codex app-server --listen "$1"', 'sh', L.remoteUrl], { pty: false, cwd: '/home/user/work', env: { ...(liveEnv() || {}), CODEX_HOME: home } }));
+  const srv = (L.srv = await aspawn('sh', ['-c', 'umask 077; mkdir -p "$CODEX_HOME"; exec codex app-server --listen "$1"', 'sh', L.remoteUrl], { pty: false, cwd: W(), env: { ...(liveEnv() || {}), CODEX_HOME: home } }));
   srv.stdout.cancel().catch(() => {});
   (async () => { const rd = srv.stderr.pipeThrough(new TextDecoderStream()).getReader(); for (;;) { const { done, value } = await rd.read(); if (done) break; L.srvErr = (L.srvErr + value).slice(-3000); } })().catch(() => {});
   let exited = null;
@@ -1374,7 +1516,7 @@ async function ensureLive() {
 }
 document.getElementById('st-live').addEventListener('click', () => { if (!L.ok && !L.busy && S.vm) { S.liveOff = false; ensureLive(); } });
 function liveOn(c) { return !!(L.ok && c && c.sessionId && L.threads.get(c.sessionId) === c); }
-const threadParams = (c) => ({ cwd: '/home/user/work', approvalPolicy: 'never', sandbox: 'danger-full-access', ...(c.model ? { model: c.model } : {}) });
+const threadParams = (c) => ({ cwd: W(), approvalPolicy: 'never', sandbox: 'danger-full-access', ...(c.model ? { model: c.model } : {}) });
 // subscribe the chat to c's thread: thread/start for a new chat, thread/resume (second subscriber, or a load from history) otherwise
 async function liveBind(c) {
   if (!(await ensureLive())) return false;
@@ -1554,7 +1696,7 @@ async function openTerminal(target) {
     termFit();
     if (!TT.pty) {
       const { cols, rows } = TT.term;
-      TT.pty = await S.vm.spawn('tmux', ['-S', TMUX_SOCK, 'attach', '-t', TSESS + ':' + target], { cols, rows, env: { TERM: 'xterm-256color' } });
+      TT.pty = await aspawn('tmux', ['-S', tsock(), 'attach', '-t', TSESS + ':' + target], { cols, rows, env: { TERM: 'xterm-256color' } });
       const p = TT.pty;
       p.output.pipeTo(new WritableStream({ write: (b) => TT.term.write(b) })).catch(() => {});
       p.ended.then(() => { if (TT.pty === p) { TT.pty = null; TT.term.write('\r\n[detached]\r\n'); } }).catch(() => {});
@@ -1593,7 +1735,9 @@ window.pwaCodex.tui = (id) => { const c = C.list.find((x) => x.id === id); const
 function explainer() {
   $('#howSafari').hidden = STANDALONE; $('#howApp').hidden = !STANDALONE;
 }
-$('#signin').onclick = () => { S.showManual = false; explainer(); if (S.login) { try { S.login.kill('KILL'); } catch {} S.login = null; } loginUi('intro', ''); };
+$('#signin').onclick = async () => {
+  if (S.signedIn && !['waiting', 'back', 'completing'].includes(S.loginPhase)) { if (!(await addAccount())) return; }   // + Add account: a new Linux user, then the same sign-in
+  S.showManual = false; explainer(); if (S.login) { try { S.login.kill('KILL'); } catch {} S.login = null; } loginUi('intro', ''); };
 $('#introGo').onclick = () => {
   try { if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission().catch(() => {}); } catch {}
   if (S.relay && !S.relay.url) { loginUi('idle', 'Internet relay is offline, so sign-in cannot work right now.'); return; }
@@ -1604,7 +1748,7 @@ $('#finish').onclick = () => pasteFromClipboard().catch((e) => loginUi('back', S
 $('#manualToggle').onclick = () => { S.showManual = true; loginUi(S.loginPhase); };
 $('#pasteGo').onclick = () => forwardCallback($('#paste').value).catch((e) => ($('#loginMsg').textContent = String(e.message || e)));
 $('#paste').addEventListener('input', () => { if (parseCallback($('#paste').value)) forwardCallback($('#paste').value); });
-async function signOut() { await S.vm.exec('codex', ['logout']).catch(() => {}); await forgetAuth(); await syncDisk(); await refreshLogin(); loginUi('idle', ''); show('welcome'); }
+async function signOut() { await aexec('codex', ['logout']).catch(() => {}); await forgetAuth(); await syncDisk(); await refreshLogin(); loginUi('idle', ''); show('welcome'); }
 $('#limitsRefresh').onclick = () => refreshLimits();
 window.pwaCodex.appServer = appServer; window.pwaCodex.diag = () => JSON.parse(JSON.stringify(S.diag)); window.pwaCodex.refreshLimits = refreshLimits;
 window.pwaCodex.refreshLogin = () => refreshLogin();
@@ -1613,7 +1757,6 @@ $('#send').onclick = send;
 $('#input').addEventListener('input', () => { autoGrow(); renderGates(); });
 $('#input').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !('ontouchstart' in window)) { e.preventDefault(); send(); } });
 $('#newChat').onclick = () => newChat();
-$('#acctCard').onclick = () => show('home');
 $('#homeBack').onclick = () => show('welcome');
 $('#chatBack').onclick = () => { C.cur = null; show('home'); };
 $('#modelChip').onclick = () => pickModel();

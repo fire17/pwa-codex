@@ -245,15 +245,15 @@ try {
     // ---- Group C: live streaming from codex app-server (shared with the tmux TUI). Mock Responses API + dummy key; no real login. ----
     try {
       const cfg = mockConfig(MOCK.url);
-      await page.evaluate((cfg) => window.pwaCodex.sh(`rm -rf /home/user/.chC; mkdir -p /home/user/.chC && cat > /home/user/.chC/config.toml <<'EOF_CFG'\n${cfg}\nEOF_CFG\nprintf %s dummy-not-a-real-key-0000 | CODEX_HOME=/home/user/.chC codex login --with-api-key >/dev/null 2>&1; ls /home/user/.chC`), cfg);
-      await page.evaluate(() => window.pwaCodex.setTestEnv({ CODEX_HOME: '/home/user/.chC', OPENAI_API_KEY: 'dummy-not-a-real-key-0000' }));
+      await page.evaluate((cfg) => window.pwaCodex.sh(`rm -rf /home/codex1/.chC; mkdir -p /home/codex1/.chC && cat > /home/codex1/.chC/config.toml <<'EOF_CFG'\n${cfg}\nEOF_CFG\nprintf %s dummy-not-a-real-key-0000 | CODEX_HOME=/home/codex1/.chC codex login --with-api-key >/dev/null 2>&1; ls /home/codex1/.chC`), cfg);
+      await page.evaluate(() => window.pwaCodex.setTestEnv({ CODEX_HOME: '/home/codex1/.chC', OPENAI_API_KEY: 'dummy-not-a-real-key-0000' }));
       const caps = await page.evaluate(() => window.pwaCodex.liveCaps());
       console.log('INFO live caps:', JSON.stringify({ ...caps, help: undefined }));
       console.log('INFO codex app-server/remote help:', caps.help.replace(/\s*\n\s*/g, ' | ').slice(0, 4000));
       const on = await page.evaluate(() => window.pwaCodex.setLive(true));
       let lv = await page.evaluate(() => window.pwaCodex.live());
       console.log('INFO live server:', JSON.stringify(lv));
-      if (!lv.ok) console.log('INFO live server ps/sock:', (await page.evaluate(() => window.pwaCodex.sh('ps -o pid,user,args | grep -i "app-server" | grep -v grep; ls -la /home/user/.chC/app-server-control/ 2>&1; ls -la /tmp/codex-daemon-* 2>&1 | head'))).stdout.replace(/\n/g, ' | ').slice(0, 1200));
+      if (!lv.ok) console.log('INFO live server ps/sock:', (await page.evaluate(() => window.pwaCodex.sh('ps -o pid,user,args | grep -i "app-server" | grep -v grep; ls -la /home/codex1/.chC/app-server-control/ 2>&1; ls -la /tmp/codex-daemon-* 2>&1 | head'))).stdout.replace(/\n/g, ' | ').slice(0, 1200));
       check('Group C: codex app-server --listen runs in the guest and the chat connects to it (WebSocket upgrade + initialize)', on === true && lv.ok, `${lv.transport} ${lv.remoteUrl} ${lv.sock || ''} ${lv.error || ''}`);
       const turns = async () => (await page.evaluate(() => window.pwaCodex.live())).counts['turn/completed'] || 0;
       const waitTurn = async (n0, ms = 120000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if ((await turns()) > n0) return true; await page.waitForTimeout(800); } return false; };
@@ -297,7 +297,7 @@ try {
       await page.evaluate((id) => window.pwaCodex.sendTui(id, 'edit a file please'), cid);
       await waitTurn(n0);
       itC = await page.evaluate((id) => window.pwaCodex.items(id), cid);
-      const fileOk = (await page.evaluate(() => window.pwaCodex.sh('cat /home/user/work/live-test.txt 2>&1'))).stdout.trim();
+      const fileOk = (await page.evaluate(() => window.pwaCodex.sh('cat /home/codex1/work/live-test.txt 2>&1'))).stdout.trim();
       console.log('INFO live file-change turn:', JSON.stringify({ items: itC.slice(-3), file: fileOk, methods: (await page.evaluate((id) => window.pwaCodex.live(id), cid)).conv.methods }));
       check('Group C: file changes show up live (fileChange item -> ✎ card) and the file is written', itC.some((x) => x.c === 'harness' && /^✎/.test(x.h || '') && /live-test\.txt/.test(x.h)) && /written by the mock/.test(fileOk), fileOk + ' ' + JSON.stringify(itC.filter((x) => x.h).map((x) => x.h).slice(-3)));
       // errors: a failing request ends the turn in the error state with an error bubble
@@ -343,6 +343,49 @@ try {
     await page.evaluate(() => window.pwaCodex.setLive(false)).catch(() => {});
     await page.evaluate(() => window.pwaCodex.setTestEnv(null));
 
+    // ---- Group D: accounts = real Linux users codexN (uid 10000+N, /home/codexN 0700, umask 077); A cannot read B ----
+    try {
+      const D0 = await page.evaluate(() => window.pwaCodex.accounts());
+      console.log('INFO accounts at start:', JSON.stringify(D0));
+      check('Group D: the app runs as Linux user codex1 (uid 10001) from the first boot', D0.ready && D0.cur === 1 && D0.home === '/home/codex1', JSON.stringify({ cur: D0.cur, home: D0.home }));
+      const id1 = (await page.evaluate(() => window.pwaCodex.ash(1, 'id -u; id -g; id -un; echo "$HOME|$CODEX_HOME"; umask; stat -c "%a %u" $HOME; : > $HOME/.pwa/perm-probe; stat -c %a $HOME/.pwa/perm-probe'))).stdout.trim().split('\n');
+      console.log('INFO codex1 identity:', JSON.stringify(id1));
+      check('Group D: codex1 processes: uid/gid 10001, HOME /home/codex1, CODEX_HOME ~/.codex, umask 077, home 0700, new files 0600', id1[0] === '10001' && id1[1] === '10001' && id1[2] === 'codex1' && id1[3] === '/home/codex1|/home/codex1/.codex' && /^0?077$/.test(id1[4]) && id1[5] === '700 10001' && id1[6] === '600', JSON.stringify(id1));
+      await page.evaluate(() => window.pwaCodex.ensureUser(2));
+      const own2 = (await page.evaluate(() => window.pwaCodex.ash(2, 'id -u; echo "$HOME|$CODEX_HOME"; echo secret-of-B > $CODEX_HOME/probe-b && cat $CODEX_HOME/probe-b; stat -c %a $CODEX_HOME/probe-b; stat -c "%a %U" $HOME; codex --version; printf %s dummy-not-a-real-key-0000 | codex login --with-api-key >/dev/null 2>&1; codex login status >/dev/null 2>&1; echo login=$?; stat -c "%a %U" $CODEX_HOME/auth.json'))).stdout.trim().split('\n');
+      console.log('INFO codex2 own operations:', JSON.stringify(own2));
+      check("Group D: account B (codex2, uid 10002) works in its own home: writes/reads its files, runs codex, signs in (dummy key) with auth.json 0600", own2[0] === '10002' && own2[1] === '/home/codex2|/home/codex2/.codex' && own2[2] === 'secret-of-B' && own2[3] === '600' && own2[4] === '700 codex2' && /codex-cli 0\.174\.0/.test(own2[5]) && own2[6] === 'login=0' && own2[7] === '600 codex2', JSON.stringify(own2));
+      const aReadsB = (await page.evaluate(() => window.pwaCodex.ash(1, 'cat /home/codex2/.codex/probe-b 2>&1; echo rc=$?; ls /home/codex2 2>&1; echo rc=$?; cat /home/codex2/.codex/auth.json 2>&1 | head -c 80; echo; echo rc=$?; : > /home/codex2/x 2>&1; echo rc=$?'))).stdout;
+      const bReadsA = (await page.evaluate(() => window.pwaCodex.ash(2, 'ls /home/codex1/.pwa 2>&1; echo rc=$?; cat /home/codex1/.pwa/perm-probe 2>&1; echo rc=$?; CODEX_HOME=/home/codex1/.codex codex login status 2>&1 | tail -1'))).stdout;
+      console.log('INFO A->B:', JSON.stringify(aReadsB), 'B->A:', JSON.stringify(bReadsA));
+      const denied = (t) => (t.match(/Permission denied/g) || []).length;
+      check('Group D: account A cannot read or write B\'s home or CODEX_HOME (Permission denied)', denied(aReadsB) >= 3 && !/secret-of-B|dummy|OPENAI|token/i.test(aReadsB) && !/rc=0/.test(aReadsB), aReadsB.replace(/\n/g, ' | '));
+      check('Group D: account B cannot read A\'s home (Permission denied)', denied(bReadsA) >= 2 && !/rc=0/.test(bReadsA.split('\n').slice(0, 4).join('\n')), bReadsA.replace(/\n/g, ' | '));
+      const procs = (await page.evaluate(() => window.pwaCodex.sh('ps -o user,args | grep -E "tmux|codex" | grep -v grep', { user: 'root' }))).stdout.trim();
+      const tsock1 = (await page.evaluate(() => window.pwaCodex.ash(1, 'stat -c "%a %U" $HOME/.mc-tmux.sock'))).stdout.trim();
+      console.log('INFO processes:', JSON.stringify(procs), 'tmux sock:', tsock1);
+      check("Group D: codex1's tmux server and codex processes run as codex1 (none as root/user), socket in its home", /codex1/.test(procs) && procs.split('\n').every((l) => /^\s*codex\d+\s/.test(l)) && /codex1$/.test(tsock1), procs.replace(/\n/g, ' | ').slice(0, 300));
+      // switch to B: its own tmux session/server, chats and sign-in; A's tmux socket is out of reach
+      const sw = await page.evaluate(() => window.pwaCodex.switchAccount(2, true));
+      await page.evaluate(() => window.pwaCodex.ensureTmux());
+      const D2 = await page.evaluate(() => window.pwaCodex.accounts());
+      const t2 = (await page.evaluate(() => window.pwaCodex.sh('stat -c "%a %U" $HOME/.mc-tmux.sock; tmux -S $HOME/.mc-tmux.sock ls -F "#{session_name}"; tmux -S /home/codex1/.mc-tmux.sock ls 2>&1; echo rc=$?'))).stdout.trim();
+      console.log('INFO after switch to codex2:', JSON.stringify({ sw, cur: D2.cur, list: D2.list, t2 }));
+      check('Group D: switching to account B uses its own tmux server + session (codex2), A\'s tmux is unreachable', sw && D2.cur === 2 && /codex2/.test(t2.split('\n')[0]) && /^mc$/m.test(t2) && /Permission denied|No such file|error connecting/i.test(t2) && /rc=[1-9]/.test(t2), t2.replace(/\n/g, ' | '));
+      check('Group D: B is listed as a signed-in account', D2.list.some((x) => x.n === 2 && x.signedIn), JSON.stringify(D2.list));
+      await page.evaluate(() => window.pwaCodex.setAccountInfo(2, { snap: { primary: { usedPercent: 42, windowDurationMins: 300 }, secondary: { usedPercent: 12, windowDurationMins: 10080 } }, lim: true }));   // CI demo bars
+      await page.evaluate(() => window.pwaCodex.show('welcome')); await page.waitForTimeout(500);
+      const ui = await page.evaluate(() => ({ cards: [...document.querySelectorAll('#accts .acard')].map((c) => ({ n: c.dataset.n, nm: c.querySelector('.nm').textContent, mt: c.querySelector('.mt').textContent, bars: c.querySelectorAll('.mini').length, pic: c.querySelector('.avatar').textContent })), add: document.querySelector('#signin').textContent, sub: document.querySelector('#subtitle').textContent }));
+      console.log('INFO accounts screen:', JSON.stringify(ui));
+      await page.screenshot({ path: `ui-${bname}${variant ? '-' + variant : ''}-15-accounts.png` });
+      check('Group D: welcome lists the accounts as cards (avatar, name, 5h/Week mini bars) + "+ Add account"', ui.cards.length >= 1 && ui.cards.some((c) => c.n === '2' && c.pic && c.bars === 2) && ui.add === '+ Add account' && ui.sub === 'Your accounts', JSON.stringify(ui));
+      const back = await page.evaluate(() => window.pwaCodex.switchAccount(1, true));
+      await page.evaluate(() => window.pwaCodex.ensureTmux());
+      const D3 = await page.evaluate(() => window.pwaCodex.accounts());
+      check('Group D: switching back to A restores its own chats (list from /home/codex1/.pwa)', back && D3.cur === 1 && (await page.evaluate(() => window.pwaCodex.convs().length)) >= 1, String(D3.cur));
+      out.groupD = { D0, own2, aReadsB, bReadsA, procs, t2, ui };
+    } catch (e) { check('Group D: accounts section ran', false, String(e && e.stack || e).slice(0, 400)); }
+
     // ---- repeat load: shell from the SW cache, codex from the persistent disk ----
     // CODEX_HOME persistence marker (stands in for auth.json / sessions; no real credentials)
     // Real flow: write, sync in the guest, flush the disks, then reload.
@@ -369,6 +412,8 @@ try {
     const v2 = await page.evaluate(() => window.pwaCodex.sh('codex --version'));
     console.log(`INFO data disk backend: ${r2.diag && r2.diag.disk}`);
     check('codex runs after reload', /codex-cli 0\.174\.0/.test(v2.stdout), v2.stdout.trim());
+    const DR = await page.evaluate(() => window.pwaCodex.accounts());
+    check('Group D: after reload the app is back as codex1 and still knows account codex2', DR.cur === 1 && DR.list.some((x) => x.n === 2), JSON.stringify({ cur: DR.cur, list: DR.list.map((x) => x.n) }));
     console.log(`INFO codex after reload from ${r2.src}; reinstall ms=${r2.diag && r2.diag.codexInstallMs || 0}`);
     console.log(`INFO disk persistence across reload: ${r2.src === 'disk' ? 'yes' : 'NO (codex reinstalled from ' + r2.src + ')'} disk=${r2.diag && r2.diag.disk}`);
     // Group A after reload: the list + states came back from the data disk

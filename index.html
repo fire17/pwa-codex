@@ -80,11 +80,11 @@
   .note .dim { font-size:13px; }
   #wversion { font-size:12px; color:var(--dim); text-align:center; padding-top:28px; overflow-wrap:anywhere; } /* :226-228 12sp DIM pad 28 */
   /* account card (MainActivity.card, :383-417): radius 18, padding 18/14, avatar 40dp, name 16sp bold, meta 13sp DIM */
-  #acctCard { display:block; width:100%; text-align:left; background:var(--card); border-radius:18px; padding:14px 18px; margin-bottom:12px; }
+  .acard { display:block; width:100%; text-align:left; background:var(--card); border-radius:18px; padding:14px 18px; margin-bottom:12px; }
   .avatar { border-radius:50%; display:inline-flex; align-items:center; justify-content:center; color:#fff; font-weight:700; flex:none; overflow:hidden; }
   .av40 { width:40px; height:40px; margin-right:12px; } .av36 { width:36px; height:36px; margin-right:12px; }
-  #acctCard .nm { font-size:16px; font-weight:700; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-  #acctCard .mt { font-size:13px; color:var(--dim); padding-top:2px; }
+  .acard .nm { font-size:16px; font-weight:700; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .acard .mt { font-size:13px; color:var(--dim); padding-top:2px; }
   /* miniBar (:433-450): row pad-top 8, label 12sp DIM 44dp, bar 5dp, pct 44dp right */
   .mini { display:flex; align-items:center; padding-top:8px; font-size:12px; color:var(--dim); }
   .mini .l { width:44px; } .mini .p { width:44px; text-align:right; }
@@ -204,9 +204,7 @@
       WebAssembly JSPI: Safari 27 / iOS 27+, Chrome or Edge 137+, or Firefox 153+.</span></div>
     <div class="note" id="offline" hidden><b>Internet relay is offline.</b><br><span class="dim">PWA Codex reaches the internet through a relay, and none is running right now.
       Sign-in and chat need it; everything else keeps working. Try again later.</span></div>
-    <button id="acctCard" hidden><div class="hrow" style="gap:0"><span class="avatar av40" id="acctPic"></span>
-      <div style="flex:1;min-width:0"><div class="nm" id="acctName">ChatGPT account</div><div class="mt" id="acctMeta">Checking…</div></div></div>
-      <div id="acctBars"></div></button>
+    <div id="accts"></div>
     <section id="signinCard">
       <div id="loginStatus"></div>
       <button class="pill big primary" id="signin" disabled>Sign in with ChatGPT</button>
