@@ -682,6 +682,7 @@ async function openConv(c) {
   show('chat'); $('#msgs').textContent = ''; renderChatState();
   await loadItems(c);
   if (C.cur !== c) return;
+  $('#msgs').textContent = '';   // items added while loading were already appended: render the list once
   for (const it of c.items) $('#msgs').appendChild(itemEl(it));
   $('#msgs').scrollTop = $('#msgs').scrollHeight;
 }
@@ -726,7 +727,7 @@ async function runTurn(c, text) {
   args.push(text);
   let end = null, err = '';
   try {
-    const p = await S.vm.spawn('codex', args, { pty: false, cwd: '/home/user/work' });
+    const p = await S.vm.spawn('codex', args, { pty: false, cwd: '/home/user/work', ...(S.testEnv ? { env: S.testEnv } : {}) });
     C.procs.set(c.id, p); c.pid = p.pid;
     p.stdin.getWriter().close().catch(() => {});
     const errP = new Response(p.stderr).text().catch(() => '');
@@ -803,6 +804,10 @@ window.pwaCodex.open = (id) => { const c = C.list.find((x) => x.id === id); retu
 window.pwaCodex.close = (id) => { const c = C.list.find((x) => x.id === id); if (c) closeConv(c); return !!c; };
 window.pwaCodex.home = () => show('home');
 window.pwaCodex.show = (n) => show(n);
+// CI only: a dummy key + scratch CODEX_HOME for turns (never a real login), and a direct turn without the UI gate.
+window.pwaCodex.setTestEnv = (env) => { S.testEnv = env; };
+window.pwaCodex.items = async (id) => { const c = C.list.find((x) => x.id === id); if (!c) return []; await loadItems(c); return c.items.map((x) => ({ c: x.c, t: String(x.t).slice(0, 400) })); };
+window.pwaCodex.runTurn = (id, text) => { const c = C.list.find((x) => x.id === id); return c ? runTurn(c, text) : null; };
 window.pwaCodex.flushConvs = () => { clearTimeout(saveTimer); return (saveChain = saveChain.then(flushConvs)); };
 
 // ---------- wiring ----------

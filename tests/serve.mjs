@@ -1,7 +1,7 @@
 // Static server with COOP/COEP + Range, and a bytes-sent counter (/__bytes, /__reset).
 import http from 'node:http'; import fs from 'node:fs'; import path from 'node:path';
 const root = path.resolve(process.argv[2] || '.');
-const types = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.wasm': 'application/wasm', '.json': 'application/json' };
+const types = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.wasm': 'application/wasm', '.json': 'application/json', '.svg': 'image/svg+xml', '.css': 'text/css', '.png': 'image/png' };
 let sent = {};
 http.createServer((req, res) => {
   const u = new URL(req.url, 'http://x');

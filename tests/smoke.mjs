@@ -131,6 +131,39 @@ try {
     check('UI: home, chat and conversation list render (APK layout)', homeOk && chatOk && listed, JSON.stringify({ homeOk, chatOk, listed }));
     await page.evaluate(() => window.pwaCodex.show('welcome'));
 
+    // ---- Group A: parallel conversations (dummy key, scratch CODEX_HOME; no real login) ----
+    const rh = await page.evaluate(() => window.pwaCodex.sh('codex exec resume --help >/dev/null 2>&1; echo exec_resume=$?; codex resume --help >/dev/null 2>&1; echo resume=$?; codex --help 2>&1 | grep -ci daemon | sed "s/^/daemon_mentions=/"'));
+    console.log('INFO resume support:', rh.stdout.replace(/\n/g, ' '));
+    check('codex 0.174.0 supports `codex exec resume`', /exec_resume=0/.test(rh.stdout), rh.stdout.replace(/\n/g, ' '));
+    await page.evaluate(() => window.pwaCodex.setTestEnv({ CODEX_HOME: '/tmp/chA', OPENAI_API_KEY: 'dummy-not-a-real-key-0000' }));
+    await page.evaluate(() => window.pwaCodex.sh('mkdir -p /tmp/chA'));
+    const ids = await page.evaluate(() => { const a = window.pwaCodex.newChat(); const b = window.pwaCodex.newChat(); window.pwaCodex.home();
+      window.pwaCodex.runTurn(a, 'Say hi from A'); window.pwaCodex.runTurn(b, 'Say hi from B'); return [a, b]; });
+    let both = false, pids = null, cv = null;
+    for (let i = 0; i < 120; i++) {
+      cv = await page.evaluate(() => window.pwaCodex.convs());
+      const r = ids.map((id) => cv.find((c) => c.id === id));
+      if (r.every((c) => c && c.running && c.pid)) { both = true; pids = r.map((c) => c.pid); }
+      if (r.every((c) => c && !c.running && c.state !== 'running')) break;
+      await page.waitForTimeout(1000);
+    }
+    const homeRows = await page.evaluate((ids) => ids.map((id) => !!document.querySelector(`#convList .conv[data-id="${id}"]`)), ids);
+    await page.screenshot({ path: `ui-${bname}-6-two-convs.png` });
+    const after = ids.map((id) => cv.find((c) => c.id === id));
+    console.log('INFO two convs:', JSON.stringify(after));
+    check('Group A: two conversations ran at the same time, each with its own codex process', both && pids && pids[0] !== pids[1], JSON.stringify(pids));
+    check('Group A: both listed on home with state + time', homeRows.every(Boolean) && after.every((c) => c && ['error', 'idle', 'done'].includes(c.state)), JSON.stringify({ homeRows, states: after.map((c) => c && c.state) }));
+    check('Group A: each conversation got its own session id', after.every((c) => c && c.sessionId) && after[0].sessionId !== after[1].sessionId, after.map((c) => c && c.sessionId).join(' '));
+    // resume: the next turn of A runs `codex exec resume <its session id>`; it must find the session (then hit the dummy-key 401)
+    await page.evaluate((id) => window.pwaCodex.runTurn(id, 'Again from A'), ids[0]);
+    const resumed = await page.evaluate((id) => window.pwaCodex.items(id), ids[0]);
+    const rtxt = resumed.map((x) => x.t).join('\n');
+    console.log('INFO resume turn items:', rtxt.slice(-500));
+    check('Group A: resume continues the same session (exec resume <id>)', !/no (session|rollout|thread) found|not found|unrecognized|unexpected argument/i.test(rtxt) && /401|Unauthorized|invalid_api_key|Incorrect API key/i.test(rtxt), rtxt.slice(-200).replace(/\n/g, ' '));
+    await page.evaluate((id) => window.pwaCodex.close(id), ids[1]);
+    await page.evaluate(() => window.pwaCodex.flushConvs());
+    out.groupA = { ids, pids, states: after.map((c) => c && c.state) };
+
     // ---- repeat load: shell from the SW cache, codex from the persistent disk ----
     // CODEX_HOME persistence marker (stands in for auth.json / sessions; no real credentials)
     // Real flow: write, sync in the guest, flush the disks, then reload.
@@ -159,6 +192,15 @@ try {
     check('codex runs after reload', /codex-cli 0\.174\.0/.test(v2.stdout), v2.stdout.trim());
     console.log(`INFO codex after reload from ${r2.src}; reinstall ms=${r2.diag && r2.diag.codexInstallMs || 0}`);
     console.log(`INFO disk persistence across reload: ${r2.src === 'disk' ? 'yes' : 'NO (codex reinstalled from ' + r2.src + ')'} disk=${r2.diag && r2.diag.disk}`);
+    // Group A after reload: the list + states came back from the data disk
+    await page.evaluate(() => window.pwaCodex.home()); await page.waitForTimeout(500);
+    const cv2 = await page.evaluate(() => window.pwaCodex.convs());
+    const [ga, gb] = out.groupA ? out.groupA.ids.map((id) => cv2.find((c) => c.id === id)) : [];
+    const rows2 = out.groupA ? await page.evaluate((ids) => ids.map((id) => { const e = document.querySelector(`#convList .conv[data-id="${id}"]`); return e && e.dataset.state; }), out.groupA.ids) : [];
+    await page.screenshot({ path: `ui-${bname}-7-after-reload.png` });
+    check('Group A: after reload the open chat is listed and the closed one is under Past', !!ga && !ga.closed && !!gb && gb.closed && rows2[0] && rows2[0] !== 'closed' && rows2[1] === 'closed', JSON.stringify({ rows2, a: ga && ga.state, b: gb && gb.closed }));
+    const itemsA = out.groupA ? await page.evaluate((id) => window.pwaCodex.items(id), out.groupA.ids[0]) : [];
+    check('Group A: chat messages survive reload', itemsA.some((x) => x.c === 'user' && /Again from A/.test(x.t)), String(itemsA.length));
     await page.screenshot({ path: `repeat-${bname}.png` });
   }
 } catch (e) {
