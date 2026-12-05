@@ -245,14 +245,15 @@ try {
     // ---- Group C: live streaming from codex app-server (shared with the tmux TUI). Mock Responses API + dummy key; no real login. ----
     try {
       const cfg = mockConfig(MOCK.url);
-      await page.evaluate((cfg) => window.pwaCodex.sh(`rm -rf /tmp/chC; mkdir -p /tmp/chC && cat > /tmp/chC/config.toml <<'EOF_CFG'\n${cfg}\nEOF_CFG\nprintf %s dummy-not-a-real-key-0000 | CODEX_HOME=/tmp/chC codex login --with-api-key >/dev/null 2>&1; ls /tmp/chC`), cfg);
-      await page.evaluate(() => window.pwaCodex.setTestEnv({ CODEX_HOME: '/tmp/chC', OPENAI_API_KEY: 'dummy-not-a-real-key-0000' }));
+      await page.evaluate((cfg) => window.pwaCodex.sh(`rm -rf /home/user/.chC; mkdir -p /home/user/.chC && cat > /home/user/.chC/config.toml <<'EOF_CFG'\n${cfg}\nEOF_CFG\nprintf %s dummy-not-a-real-key-0000 | CODEX_HOME=/home/user/.chC codex login --with-api-key >/dev/null 2>&1; ls /home/user/.chC`), cfg);
+      await page.evaluate(() => window.pwaCodex.setTestEnv({ CODEX_HOME: '/home/user/.chC', OPENAI_API_KEY: 'dummy-not-a-real-key-0000' }));
       const caps = await page.evaluate(() => window.pwaCodex.liveCaps());
       console.log('INFO live caps:', JSON.stringify({ ...caps, help: undefined }));
-      console.log('INFO codex app-server/remote help:', caps.help.replace(/\s*\n\s*/g, ' | ').slice(0, 1800));
+      console.log('INFO codex app-server/remote help:', caps.help.replace(/\s*\n\s*/g, ' | ').slice(0, 4000));
       const on = await page.evaluate(() => window.pwaCodex.setLive(true));
       let lv = await page.evaluate(() => window.pwaCodex.live());
       console.log('INFO live server:', JSON.stringify(lv));
+      if (!lv.ok) console.log('INFO live server ps/sock:', (await page.evaluate(() => window.pwaCodex.sh('ps -o pid,user,args | grep -i "app-server" | grep -v grep; ls -la /home/user/.chC/app-server-control/ 2>&1; ls -la /tmp/codex-daemon-* 2>&1 | head'))).stdout.replace(/\n/g, ' | ').slice(0, 1200));
       check('Group C: codex app-server --listen runs in the guest and the chat connects to it (WebSocket upgrade + initialize)', on === true && lv.ok, `${lv.transport} ${lv.remoteUrl} ${lv.sock || ''} ${lv.error || ''}`);
       const turns = async () => (await page.evaluate(() => window.pwaCodex.live())).counts['turn/completed'] || 0;
       const waitTurn = async (n0, ms = 120000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if ((await turns()) > n0) return true; await page.waitForTimeout(800); } return false; };

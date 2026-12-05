@@ -1279,10 +1279,10 @@ const liveHome = () => (S.testEnv && S.testEnv.CODEX_HOME) || '/home/user/.codex
 const liveEnv = () => (S.testEnv ? { ...S.testEnv } : undefined);
 async function liveCaps() {
   if (L.caps) return L.caps;
-  const r = await shT('codex app-server --help 2>&1 | head -30; echo =====; codex --help 2>&1 | grep -iE "remote|daemon"; echo =====; codex resume --help 2>&1 | grep -iE "remote"; echo =====; codex app-server proxy --help 2>&1 | head -12', 40000);
+  const r = await shT('codex app-server --help 2>&1; echo =====; codex --help 2>&1 | grep -iE "remote|daemon"; echo =====; codex resume --help 2>&1 | grep -iE "remote"; echo =====; codex app-server proxy --help 2>&1 | head -20', 40000);
   const [a = '', b = '', c = '', d = ''] = r.stdout.split('=====');
-  L.caps = { listen: /--listen/.test(a), unix: /unix/i.test(a), remote: /--remote/.test(b), resumeRemote: /--remote/.test(c), proxy: (/--sock/.test(d) || /Usage:.*app-server proxy/i.test(d)) && !/^error:/im.test(d), help: r.stdout.slice(0, 4000) };
-  S.diag.liveCaps = { listen: L.caps.listen, unix: L.caps.unix, remote: L.caps.remote, resumeRemote: L.caps.resumeRemote, proxy: L.caps.proxy };
+  L.caps = { listen: /--listen/.test(a), hidden: !/--listen/.test(a), unix: /unix/i.test(a), remote: /--remote/.test(b), resumeRemote: /--remote/.test(c), proxy: (/--sock/.test(d) || /Usage:.*app-server proxy/i.test(d)) && !/^error:/im.test(d), help: r.stdout.slice(0, 4000) };
+  S.diag.liveCaps = { listen: L.caps.listen, proxyHelp: oneLine(d, 300), unix: L.caps.unix, remote: L.caps.remote, resumeRemote: L.caps.resumeRemote, proxy: L.caps.proxy };
   return L.caps;
 }
 async function stopLive() {
@@ -1301,6 +1301,24 @@ async function liveClient(name) {
   try { await withTimeout(rpc.init(), 30000); } catch (e) { const err = await Promise.race([rpc.errP, new Promise((r) => setTimeout(() => r(''), 1000))]); rpc.close(); throw new Error(String(e.message || e) + (err ? ' | ' + oneLine(err, 200) : '')); }
   return rpc;
 }
+async function startLiveServer(home, tr) {
+  L.transport = tr; L.srvErr = '';
+  L.remoteUrl = tr === 'unix' ? 'unix://' : 'ws://127.0.0.1:' + LIVE_PORT;
+  const sock = home + '/app-server-control/app-server-control.sock';
+  const srv = (L.srv = await S.vm.spawn('sh', ['-c', 'umask 077; mkdir -p "$CODEX_HOME"; exec codex app-server --listen "$1"', 'sh', L.remoteUrl], { pty: false, cwd: '/home/user/work', env: { ...(liveEnv() || {}), CODEX_HOME: home } }));
+  srv.stdout.cancel().catch(() => {});
+  (async () => { const rd = srv.stderr.pipeThrough(new TextDecoderStream()).getReader(); for (;;) { const { done, value } = await rd.read(); if (done) break; L.srvErr = (L.srvErr + value).slice(-3000); } })().catch(() => {});
+  let exited = null;
+  srv.ended.then((e) => { exited = e || {}; if (L.srv === srv && L.ok) { L.ok = false; L.error = 'app-server exited ' + JSON.stringify(e); step('live', 'fail', 'app-server stopped — tap to restart'); } }).catch(() => { exited = {}; });
+  let up = false;
+  for (let i = 0; i < 60 && !up && !exited; i++) {
+    if (tr === 'unix') up = (await shT(`test -S "$(readlink -f ${q(sock)})" && echo up`, 5000)).stdout.includes('up');
+    else up = await S.vm.connect(LIVE_PORT).then((s) => { try { s.close(); } catch {} return true; }, () => false);
+    if (!up) await new Promise((r) => setTimeout(r, 500));
+  }
+  if (!up) throw new Error((exited ? 'app-server exited ' + JSON.stringify(exited) : 'app-server did not listen on ' + (tr === 'unix' ? sock : L.remoteUrl)) + (L.srvErr ? ': ' + oneLine(L.srvErr, 300) : ''));
+  if (tr === 'unix') L.sock = (await shT(`readlink -f ${q(sock)}; stat -c '%a %U' ${q(sock)} "$(readlink -f ${q(sock)})" "$(dirname "$(readlink -f ${q(sock)})")" 2>&1 | tr '\\n' ' '`, 5000)).stdout.trim();
+}
 async function ensureLive() {
   if (S.liveOff || !S.vm) return false;
   const home = liveHome();
@@ -1310,25 +1328,16 @@ async function ensureLive() {
     try {
       step('live', 'run', 'starting app-server…');
       const caps = await liveCaps();
-      if (!caps.listen) throw new Error('this codex has no app-server --listen');
+      // --listen is not always in --help; the foreground server is tried either way and its own error is shown
       await stopLive();
-      L.home = home; L.srvErr = ''; L.transport = caps.proxy ? 'unix' : 'tcp';
-      L.remoteUrl = L.transport === 'unix' ? 'unix://' : 'ws://127.0.0.1:' + LIVE_PORT;
-      const sock = home + '/app-server-control/app-server-control.sock';
-      L.srv = await S.vm.spawn('sh', ['-c', 'umask 077; mkdir -p "$CODEX_HOME"; exec codex app-server --listen "$1"', 'sh', L.remoteUrl], { pty: false, cwd: '/home/user/work', env: { ...(liveEnv() || {}), CODEX_HOME: home } });
-      L.srv.stdout.cancel().catch(() => {});
-      const srv = L.srv;
-      (async () => { const rd = srv.stderr.pipeThrough(new TextDecoderStream()).getReader(); for (;;) { const { done, value } = await rd.read(); if (done) break; L.srvErr = (L.srvErr + value).slice(-3000); } })().catch(() => {});
-      srv.ended.then((e) => { if (L.srv === srv) { L.ok = false; L.error = 'app-server exited ' + JSON.stringify(e); step('live', 'fail', 'app-server stopped — tap to restart'); } }).catch(() => {});
-      let up = false;
-      for (let i = 0; i < 60 && !up; i++) {
-        if (L.transport === 'unix') up = (await shT(`test -S "$(readlink -f ${q(sock)})" && echo up`, 5000)).stdout.includes('up');
-        else up = await S.vm.connect(LIVE_PORT).then((s) => { s.close(); return true; }, () => false);
-        if (!up) await new Promise((r) => setTimeout(r, 500));
+      L.home = home; L.tries = [];
+      // unix:// (+ `app-server proxy`) is the design; ws://127.0.0.1 (+ vm.connect) is the fallback if the socket route fails
+      for (const tr of (caps.proxy ? ['unix', 'tcp'] : ['tcp'])) {
+        try { await startLiveServer(home, tr); L.rpc = await liveClient('chat'); break; }
+        catch (e) { L.tries.push(tr + ': ' + oneLine(String(e && e.message || e), 300)); await stopLive(); L.home = home; }
       }
-      if (!up) throw new Error('app-server did not listen on ' + (L.transport === 'unix' ? sock : L.remoteUrl) + (L.srvErr ? ': ' + oneLine(L.srvErr, 200) : ''));
-      if (L.transport === 'unix') L.sock = (await shT(`readlink -f ${q(sock)}; stat -c '%a %U' ${q(sock)} "$(readlink -f ${q(sock)})" "$(dirname "$(readlink -f ${q(sock)})")" 2>&1 | tr '\\n' ' '`, 5000)).stdout.trim();
-      const rpc = await liveClient('chat');
+      if (!L.rpc) throw new Error(L.tries.join(' || '));
+      const rpc = L.rpc; L.rpc = null;
       rpc.onNote = onLiveNote;
       rpc.onClose = (why) => { if (L.rpc === rpc) { L.ok = false; L.rpc = null; L.threads.clear();
         for (const c of C.list) { if (c.live && (c.state === 'running' || c.state === 'waiting')) { c.error = 'Live stream lost: ' + oneLine(why, 80); setState(c, 'error'); } c.live = false; } step('live', 'fail', 'disconnected — tap to retry'); S.diag.liveClosed = why; } };
@@ -1483,7 +1492,7 @@ window.pwaCodex.setLive = async (on) => { S.liveOff = !on; if (!on) { await stop
 window.pwaCodex.liveClient = (name) => liveClient(name);
 window.pwaCodex.pasteTui = (id, text) => { const c = C.list.find((x) => x.id === id); return c ? pasteTui(c, text) : null; };
 window.pwaCodex.live = (id) => { const c = id && C.list.find((x) => x.id === id);
-  return { ok: L.ok, home: L.home, error: L.error, sock: L.sock, transport: L.transport, remoteUrl: L.remoteUrl, srvPid: L.srv && L.srv.pid, srvErr: L.srvErr.slice(-800), counts: L.counts, threads: [...L.threads.keys()],
+  return { ok: L.ok, home: L.home, error: L.error, tries: L.tries, sock: L.sock, transport: L.transport, remoteUrl: L.remoteUrl, srvPid: L.srv && L.srv.pid, srvErr: L.srvErr.slice(-800), counts: L.counts, threads: [...L.threads.keys()],
     conv: c ? { on: liveOn(c), sessionId: c.sessionId, deltas: c.liveDeltas || 0, trace: (c.liveTrace || []).slice(-20), methods: [...(c.liveMethods || [])], state: c.state, turnId: c.turnId || null } : null }; };
 
 // ---------- Terminal: xterm.js attached to the tmux window (current chat / main shell / other open chats) ----------
