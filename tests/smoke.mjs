@@ -204,9 +204,16 @@ try {
     const rtxt = resumed.map((x) => x.t).join('\n');
     console.log('INFO resume turn items:', rtxt.slice(-500));
     check('Group A: resume continues the same session (exec resume <id>)', !/no (session|rollout|thread) found|not found|unrecognized|unexpected argument/i.test(rtxt) && /401|Unauthorized|invalid_api_key|Incorrect API key/i.test(rtxt), rtxt.slice(-200).replace(/\n/g, ' '));
+    // conversation list: an errored chat's row shows the chat view's human line (humanError), never the raw API text
+    const rowLines = await page.evaluate((id) => { const e = document.querySelector(`#convList .conv[data-id="${id}"] .cd`);
+      return { real: e ? e.textContent : null, state: e ? e.closest('.conv').dataset.state : null,
+        p401: window.pwaCodex.convRowLine('unexpected status 401 Unauthorized: Missing bearer or basic authentication in header, url: https://api.openai.com/v1/responses'),
+        pJson: window.pwaCodex.convRowLine('{"error":{"message":"x is wrong","type":"invalid_request_error"}}') }; }, ids[0]);
+    const rawRe = /unexpected status|Missing bearer|[{}]/;
+    check('Conversation list: an error row shows the human line (401 -> sign-in line, else "Request failed: …"), short, no raw text', / · Not signed in or the sign-in expired/.test(rowLines.p401) && !rawRe.test(rowLines.p401) && / · Request failed: x is wrong/.test(rowLines.pJson) && !rawRe.test(rowLines.pJson) && rowLines.p401.length < 160 && (rowLines.state !== 'error' || !rawRe.test(rowLines.real || '')), JSON.stringify(rowLines));
     await page.evaluate((id) => window.pwaCodex.close(id), ids[1]);
     await page.evaluate(() => window.pwaCodex.flushConvs());
-    out.groupA = { ids, pids, states: after.map((c) => c && c.state) };
+    out.groupA ={ ids, pids, states: after.map((c) => c && c.state) };
 
     // ---- Group B: tmux from the mirrored apks, Codex TUI in a tmux window, Terminal (xterm) + picker ----
     await page.evaluate(() => window.pwaCodex.setLive(false));   // Group B covers the rollout fallback path; Group C the live one
@@ -439,6 +446,7 @@ try {
       out.F3 = { id: tc };
       // F4 live path: the app-server's account/rateLimits/updated notification (seen in the live stream) redraws the bars
       const sawRl = (await page.evaluate(() => window.pwaCodex.live())).counts['account/rateLimits/updated'] || 0;
+      const limBefore = await page.evaluate(() => { const el = document.querySelector('#limits'); return { data: [...document.querySelectorAll('#limitsBody .lt span')].some((e) => /^\d+% used$/.test(e.textContent)), signedIn: !!window.pwaState.signedIn, why: el.classList.contains('wait') ? el.dataset.why : '' }; });
       await page.evaluate(() => window.pwaCodex.applyLimits({ primary: { usedPercent: 63, windowDurationMins: 300, resetsAt: Math.round(Date.now() / 1000) + 7200 }, secondary: { usedPercent: 21, windowDurationMins: 10080, resetsAt: Math.round(Date.now() / 1000) + 86400 * 3 } }));
       await page.evaluate(() => window.pwaCodex.home()); await page.waitForTimeout(300);
       const lvw = await page.evaluate(() => window.pwaCodex.limitsView());
@@ -446,6 +454,9 @@ try {
       console.log('INFO limits view:', JSON.stringify({ sawRl, lvw }));
       // no account is signed in yet here (Group D creates codex2 later), so there are no cards: check the bars the card would draw
       check('F4: a rate-limit snapshot fills the home card (5-hour / Weekly, % used, resets in) and the account mini bars', sawRl >= 1 && /^5-hour 63% used resets in (1 h 59 m|2 h 0 m)/.test(lvw.rows[0] || '') && /^Weekly 21% used resets in (2 d 23 h|3 d 0 h)/.test(lvw.rows[1] || '') && lvw.curBars.join('|') === '5h 63%|Week 21%' && (!lvw.card || (lvw.card.bars.length === 2 && !/limits unavailable/.test(lvw.card.mt))), JSON.stringify(lvw));
+      // with limit data on the card, the "Sign in to see limits" line must not show (it is only for when there is no data)
+      const limGate = await page.evaluate(() => { const el = document.querySelector('#limits'); return { wait: el.classList.contains('wait'), why: el.dataset.why || '', after: getComputedStyle(el, '::after').content, gates: window.pwaCodex.gates() }; });
+      check('Home usage card: no "Sign in to see limits" line while limit data is shown', !limGate.wait && !/Sign in to see limits/.test(limGate.why + limGate.after) && limGate.gates.limits === true && !limGate.gates.waiting.some((w) => /^limits:/.test(w)) && (limBefore.data || limBefore.signedIn || limBefore.why === 'Sign in to see limits'), JSON.stringify({ limBefore, limGate }));
       await page.evaluate(() => window.pwaCodex.setEngine(null, 'simple'));   // later sections start from the default
       await page.evaluate((ids) => ids.forEach((id) => window.pwaCodex.close(id)), [s0, nx]);
       await page.evaluate(() => window.pwaCodex.flushConvs());

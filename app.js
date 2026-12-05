@@ -63,12 +63,14 @@ function renderGates() {
   gate('#termBtn', ok('tmux') || ok('linux'), 'Linux: ' + st('linux'));
   gate('#newChat', ok('codex'), 'Codex: ' + st('codex'));
   gate('#signin', ok('codex') && S.relay && S.relay.url, !ok('codex') ? 'Codex: ' + st('codex') : 'Relay: ' + st('net'));
-  gate('#limits', ok('codex') && S.signedIn, !ok('codex') ? 'Codex: ' + st('codex') : 'Sign in to see limits');
+  // the card shows real numbers (refresh or a live update) -> it is live; the sign-in line only when there is no limit data
+  const hasLim = [...document.querySelectorAll('#limitsBody .lim .lt span')].some((e) => /^\d+% used$/.test(e.textContent));
+  gate('#limits', hasLim || (ok('codex') && S.signedIn), !ok('codex') ? 'Codex: ' + st('codex') : 'Sign in to see limits');
   gate('#modelChip', ok('codex') && S.signedIn, 'Codex: ' + st('codex'));
   gate('#effortChip', ok('codex') && S.signedIn, 'Codex: ' + st('codex'));
   const tw = $('#termWhy'); if (tw) tw.textContent = ok('tmux') ? '' : S.steps.tmux ? 'tmux: ' + st('tmux') : '';
   const lw = $('#liveWhy'); if (lw) lw.textContent = !C.cur || L.ok || !S.steps.live ? '' : 'Live stream: ' + st('live') + ' (chat still works)';
-  S.gates = { term: ok('tmux') || ok('linux'), newChat: ok('codex'), signin: !!(ok('codex') && S.relay && S.relay.url), limits: !!(ok('codex') && S.signedIn) };
+  S.gates = { term: ok('tmux') || ok('linux'), newChat: ok('codex'), signin: !!(ok('codex') && S.relay && S.relay.url), limits: hasLim || !!(ok('codex') && S.signedIn) };
 }
 function diag() {
   const d = S.diag;
@@ -719,7 +721,7 @@ function applyLimits(snap) {
     const bar = d.querySelector('i'); bar.style.width = Math.min(100, w.used) + '%'; bar.style.background = barColor(w.used);
     box.appendChild(d);
   });
-  renderAccount();
+  renderAccount(); renderGates();
   $('#limitsUpdated').textContent = 'As of ' + new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 }
 window.pwaCodex.fmtWindow = (w, f) => fmtWindow(w, f);
@@ -757,7 +759,7 @@ async function refreshLimits() {
     renderAccount();
     $('#limitsUpdated').textContent = 'As of ' + new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
   } catch (e) { limitPlaceholders(); $('#limitsBody').appendChild(Object.assign(document.createElement('div'), { className: 'ld', textContent: "Couldn't read limits: " + (e && e.message || e) })); $('#limitsUpdated').textContent = ''; }
-  finally { S.limitsBusy = false; $('#limitsRefresh').disabled = false; $('#limitsRefresh').textContent = 'Refresh'; }
+  finally { S.limitsBusy = false; $('#limitsRefresh').disabled = false; $('#limitsRefresh').textContent = 'Refresh'; renderGates(); }
 }
 
 // ---------- notifications (asked before sign-in, used when it completes) ----------
@@ -1018,7 +1020,7 @@ function convRow(c, past) {
   r.querySelector('.g').textContent = GLYPH[st] || '✓';
   r.querySelector('.ct').textContent = c.title;
   const word = past ? 'closed' : st === 'waiting' ? `waiting — ${RUN.active} running` : st;
-  const tail = st === 'error' && c.error ? c.error : c.preview;
+  const tail = st === 'error' && c.error ? oneLine(humanError(c.error).short, 90) : c.preview;   // same human line as the chat view
   r.querySelector('.cd').textContent = [ENGINE_TAG[engineOf(c)], word, ago(c.lastAt)].filter(Boolean).join(' · ') + (tail ? ' · ' + tail : '');
   r.querySelector('.cd').title = new Date(c.lastAt).toLocaleString();
   if (past) {
@@ -1373,6 +1375,7 @@ window.pwaCodex.gates = () => ({ ...S.gates, waiting: [...document.querySelector
 window.pwaCodex.turnCap = () => ({ cap: turnCap(), ram: S.vm && S.vm.memoryMiB, active: RUN.active, waiting: RUN.waiters.length });
 window.pwaCodex.items = async (id) => { const c = C.list.find((x) => x.id === id); if (!c) return []; await loadItems(c); return c.items.map((x) => ({ c: x.c, t: String(x.t).slice(0, 400), ...(x.h ? { h: x.h } : {}), ...(x.d ? { d: String(x.d).slice(-400) } : {}) })); };
 window.pwaCodex.humanError = (s) => humanError(s);
+window.pwaCodex.convRowLine = (err) => convRow({ id: 'probe', title: 'probe', state: 'error', error: err, lastAt: Date.now() }, false).querySelector('.cd').textContent;
 window.pwaCodex.runTurn = (id, text) => { const c = C.list.find((x) => x.id === id); return c ? runTurn(c, text) : null; };
 window.pwaCodex.flushConvs = () => { clearTimeout(saveTimer); return (saveChain = saveChain.then(flushConvs)); };
 
