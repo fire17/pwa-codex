@@ -40,7 +40,7 @@ try {
   await reset();
   await page.goto(URL0, { timeout: 120000 });
   await page.waitForTimeout(2500);
-  await page.screenshot({ path: `ui-${bname}-1-setup.png` });
+  await page.screenshot({ path: `ui-${bname}${variant ? '-' + variant : ''}-1-setup.png` });
   const r1 = await waitStage('first', 25 * 60000);
   const b1 = await bytes();
   out.first = { ...r1, bytes: b1 };
@@ -111,23 +111,34 @@ try {
 
     // ---- UI screens (APK 1:1 redesign): welcome/sign-in, home, chat. Demo bubbles are injected, no real chat. ----
     await page.evaluate(() => window.pwaCodex.refreshLogin());
-    await page.screenshot({ path: `ui-${bname}-2-welcome.png` });
+    await page.evaluate(() => window.pwaCodex.home()); await page.waitForTimeout(300);
+    await page.screenshot({ path: `ui-${bname}${variant ? '-' + variant : ''}-3a-home-empty.png` });
+    await page.evaluate(() => window.pwaCodex.show('welcome'));
+    await page.screenshot({ path: `ui-${bname}${variant ? '-' + variant : ''}-2-welcome.png` });
     await page.evaluate(() => window.pwaCodex.home());
     await page.waitForTimeout(500);
     const homeOk = await page.isVisible('#convCard') && await page.isVisible('#limits') && !(await page.isVisible('#welcome'));
-    await page.screenshot({ path: `ui-${bname}-3-home.png` });
+    await page.screenshot({ path: `ui-${bname}${variant ? '-' + variant : ''}-3-home.png` });
     const demo = await page.evaluate(() => { const id = window.pwaCodex.newChat();
       window.pwaCodex.addItem(id, 'user', 'UI screenshot: what does this project do?');
       window.pwaCodex.addItem(id, 'harness', 'README.md\napp.js', '$ ls');
       window.pwaCodex.addItem(id, 'codex', 'This is a demo bubble injected by the CI smoke test (no real chat).');
       return id; });
     await page.waitForTimeout(500);
+    const bubbles = await page.evaluate(() => document.querySelectorAll('#msgs .it').length);
+    check('UI: no duplicate bubbles (3 items -> 3 rows)', bubbles === 3, String(bubbles));
     const chatOk = await page.isVisible('#chat') && await page.isVisible('#input') && (await page.textContent('#chatTitle')).length > 0;
-    await page.screenshot({ path: `ui-${bname}-4-chat.png` });
+    await page.screenshot({ path: `ui-${bname}${variant ? '-' + variant : ''}-4-chat.png` });
     await page.click('#chatBack'); await page.waitForTimeout(300);
     const listed = await page.evaluate((id) => !!document.querySelector(`#convList .conv[data-id="${id}"]`), demo);
-    await page.screenshot({ path: `ui-${bname}-5-home-list.png` });
+    await page.screenshot({ path: `ui-${bname}${variant ? '-' + variant : ''}-5-home-list.png` });
     await page.evaluate(() => window.pwaCodex.close(window.pwaCodex.convs()[0].id));
+    const ui2 = await page.evaluate(() => ({ disk: window.pwaCodex.diag().disk, footer: document.querySelector('#homeVersion').textContent,
+      term: !!document.querySelector('#termBtn') && getComputedStyle(document.querySelector('#termBtn')).display !== 'none',
+      limitRows: document.querySelectorAll('#limitsBody .lim').length, nameLines: [document.querySelector('#homeName').textContent, document.querySelector('#homeAccount').hidden ? '' : document.querySelector('#homeAccount').textContent] }));
+    console.log('INFO ui:', JSON.stringify(ui2));
+    if (bname === 'webkit' && !variant) check('WebKit uses the IndexedDB data disk (disk=idb in diag and footer)', ui2.disk === 'idb' && /disk idb/.test(ui2.footer), ui2.disk + ' | ' + ui2.footer);
+    check('UI: Terminal chip visible in chat header, 2 limit rows, home name not repeated', ui2.term && ui2.limitRows >= 2 && ui2.nameLines[0] !== ui2.nameLines[1], JSON.stringify(ui2));
     check('UI: home, chat and conversation list render (APK layout)', homeOk && chatOk && listed, JSON.stringify({ homeOk, chatOk, listed }));
     await page.evaluate(() => window.pwaCodex.show('welcome'));
 
@@ -148,7 +159,7 @@ try {
       await page.waitForTimeout(1000);
     }
     const homeRows = await page.evaluate((ids) => ids.map((id) => !!document.querySelector(`#convList .conv[data-id="${id}"]`)), ids);
-    await page.screenshot({ path: `ui-${bname}-6-two-convs.png` });
+    await page.screenshot({ path: `ui-${bname}${variant ? '-' + variant : ''}-6-two-convs.png` });
     const after = ids.map((id) => cv.find((c) => c.id === id));
     console.log('INFO two convs:', JSON.stringify(after));
     check('Group A: two conversations ran at the same time, each with its own codex process', both && pids && pids[0] !== pids[1], JSON.stringify(pids));
@@ -197,7 +208,7 @@ try {
     const cv2 = await page.evaluate(() => window.pwaCodex.convs());
     const [ga, gb] = out.groupA ? out.groupA.ids.map((id) => cv2.find((c) => c.id === id)) : [];
     const rows2 = out.groupA ? await page.evaluate((ids) => ids.map((id) => { const e = document.querySelector(`#convList .conv[data-id="${id}"]`); return e && e.dataset.state; }), out.groupA.ids) : [];
-    await page.screenshot({ path: `ui-${bname}-7-after-reload.png` });
+    await page.screenshot({ path: `ui-${bname}${variant ? '-' + variant : ''}-7-after-reload.png` });
     check('Group A: after reload the open chat is listed and the closed one is under Past', !!ga && !ga.closed && !!gb && gb.closed && rows2[0] && rows2[0] !== 'closed' && rows2[1] === 'closed', JSON.stringify({ rows2, a: ga && ga.state, b: gb && gb.closed }));
     const itemsA = out.groupA ? await page.evaluate((id) => window.pwaCodex.items(id), out.groupA.ids[0]) : [];
     check('Group A: chat messages survive reload', itemsA.some((x) => x.c === 'user' && /Again from A/.test(x.t)), String(itemsA.length));

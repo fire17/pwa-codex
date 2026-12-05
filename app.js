@@ -303,14 +303,15 @@ async function refreshLogin() {
   if (!S.signedIn && S.screen !== 'welcome' && was) show('welcome');
   renderSetup();
 }
-function renderAccount() {
-  const a = S.limits && S.limits.acct, email = a && a.email, plan = a && a.planType;
-  const key = email || 'ChatGPT account';
-  avatar($('#acctPic'), key, 40); avatar($('#homePic'), key, 36);
-  $('#acctName').textContent = email || 'ChatGPT account'; $('#homeName').textContent = email || 'ChatGPT account';
+function renderAccount() {   // APK home header: one name line (22sp) + one account line (14sp) only when it adds something
+  const a = S.limits && S.limits.acct, email = a && a.email, name = a && (a.name || a.displayName), plan = a && a.planType;
   const cap = (s) => (s ? s[0].toUpperCase() + s.slice(1) : '');
+  const title = email || name || 'ChatGPT account';
+  avatar($('#acctPic'), title, 40); avatar($('#homePic'), title, 36);
+  $('#acctName').textContent = title; $('#homeName').textContent = title;
   $('#acctMeta').textContent = plan ? cap(plan) + ' plan' : S.limits ? 'limits unavailable' : 'Checking…';
-  $('#homeAccount').textContent = [plan && cap(plan) + ' plan', email].filter(Boolean).join(' · ') || 'ChatGPT account';
+  const line = [plan && cap(plan) + ' plan', name && email ? name : ''].filter(Boolean).join(' · ');
+  $('#homeAccount').textContent = line; $('#homeAccount').hidden = !line;
 }
 
 // ---------- auth backup: ~/.codex/auth.json mirrored to this origin's IndexedDB (never logged or shown) ----------
@@ -366,6 +367,15 @@ function fmtWindow(w, fallback) {
   if (w.resetsAt) { const m = Math.max(0, Math.round((w.resetsAt * 1000 - Date.now()) / 60000)); reset = m >= 1440 ? `resets in ${Math.floor(m / 1440)} d ${Math.floor((m % 1440) / 60)} h` : `resets in ${Math.floor(m / 60)} h ${m % 60} m`; }
   return { name, used: Math.round(w.usedPercent || 0), reset };
 }
+function limitPlaceholders() {   // the 5-hour + Weekly rows with "—" until real numbers arrive (APK layout)
+  const box = $('#limitsBody'); box.textContent = '';
+  for (const n of ['5-hour', 'Weekly']) {
+    const d = document.createElement('div'); d.className = 'lim';
+    d.innerHTML = '<div class="lt"><span></span><span>— used</span></div><div class="lbar"><i style="width:0"></i></div><div class="ld">resets in —</div>';
+    d.querySelector('span').textContent = n; box.appendChild(d);
+  }
+}
+limitPlaceholders();
 const barColor = (u) => (u >= 90 ? 'var(--red)' : u >= 70 ? 'var(--amber)' : 'var(--green)');   // MainActivity.java:452-454
 async function refreshLimits() {
   if (S.limitsBusy) return; S.limitsBusy = true;
@@ -379,7 +389,8 @@ async function refreshLimits() {
     const rows = [fmtWindow(snap && snap.primary, '5-hour'), fmtWindow(snap && snap.secondary, 'Weekly')].filter(Boolean);
     const box = $('#limitsBody'); box.textContent = '';
     const mini = $('#acctBars'); mini.textContent = '';
-    if (!rows.length) box.appendChild(Object.assign(document.createElement('div'), { className: 'dim', style: 'font-size:14px', textContent: r.rl && r.rl.error ? "Couldn't read limits: " + oneLine(r.rl.error.message, 120) : 'No limit data reported.' }));
+    if (!rows.length) { limitPlaceholders(); box.appendChild(Object.assign(document.createElement('div'), { className: 'ld', textContent: r.rl && r.rl.error ? "Couldn't read limits: " + oneLine(r.rl.error.message, 120) : 'No limit data reported.' })); }
+    else box.textContent = '';
     rows.forEach((w, i) => {
       const d = document.createElement('div'); d.className = 'lim';
       d.innerHTML = '<div class="lt"><span></span><span></span></div><div class="lbar"><i></i></div>' + (w.reset ? '<div class="ld"></div>' : '');
@@ -394,7 +405,7 @@ async function refreshLimits() {
       mini.appendChild(m);
     });
     $('#limitsUpdated').textContent = 'As of ' + new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-  } catch (e) { $('#limitsBody').textContent = "Couldn't read limits: " + (e && e.message || e); $('#limitsUpdated').textContent = ''; }
+  } catch (e) { limitPlaceholders(); $('#limitsBody').appendChild(Object.assign(document.createElement('div'), { className: 'ld', textContent: "Couldn't read limits: " + (e && e.message || e) })); $('#limitsUpdated').textContent = ''; }
   finally { S.limitsBusy = false; $('#limitsRefresh').disabled = false; $('#limitsRefresh').textContent = 'Refresh'; }
 }
 
@@ -845,6 +856,7 @@ $('#expand').onclick = () => { const c = C.cur; if (!c) return; c.expanded = !c.
 $('#gear').onclick = () => sheet('Settings', ['Run diagnostics', 'Sign out'], (i) => (i === 0 ? toggleDiag() : signOut()));
 function toggleDiag() { $('#term').hidden = !$('#term').hidden; if (!$('#term').hidden) $('#term').scrollIntoView({ block: 'start' }); }
 $('#diagLink').onclick = toggleDiag;
+$('#termBtn').onclick = () => { show('home'); if ($('#term').hidden) toggleDiag(); $('#termIn').focus(); };
 $('#termRun').onclick = async () => { const c = $('#termIn').value; if (!c) return; log('\n$ ' + c + '\n'); const r = await sh(c).catch((e) => ({ stdout: '', stderr: String(e) })); log(r.stdout + r.stderr); };
 diag(); renderSetup(); show('welcome');
 boot().catch((e) => { S.errors.push(String(e && e.stack || e)); S.stage = 'error'; renderSetup(); log('\n[error] ' + (e && e.message) + '\n'); });
