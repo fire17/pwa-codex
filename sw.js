@@ -2,7 +2,7 @@
 // __BUILD__ is replaced by the commit SHA in CI, so every deploy gets a fresh cache.
 const CACHE = 'pwacodex-__BUILD__';
 const SHELL = ['./', 'index.html', 'app.js?v=__BUILD__', 'build.json?v=__BUILD__', 'manifest.webmanifest', 'icon.svg', 'icon-180.png',
-  'icon-192.png', 'icon-512.png', 'icon-maskable-512.png', 'logo.svg', 'vendor/fzstd.mjs', 'unkernel/web.mjs', 'unkernel/_chunks/core.mjs', 'unkernel/unkernel.wasm', 'alpine.erofs'];
+  'icon-192.png', 'icon-512.png', 'icon-maskable-512.png', 'logo.svg', 'vendor/xterm.js', 'vendor/xterm.css', 'vendor/addon-fit.js', 'vendor/fzstd.mjs', 'unkernel/web.mjs', 'unkernel/_chunks/core.mjs', 'unkernel/unkernel.wasm', 'alpine.erofs'];
 // codex.zst (86 MB) is cached after the first download, so a lost Linux disk never means a second download.
 const KEEP = 'pwacodex-blobs';   // survives deploys; keyed by the build's codex sha in the URL query
 const NO_CACHE = /^$/;

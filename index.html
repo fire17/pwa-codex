@@ -116,6 +116,7 @@
   #homeName { font-size:22px; font-weight:700; flex:1; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; } /* :839 22sp bold */
   .gear { font-size:24px; color:var(--dim); padding:0 4px 0 12px; }                          /* :844-845 24sp DIM */
   #homeAccount { font-size:14px; color:var(--dim); padding:4px 0 20px; overflow-wrap:anywhere; } /* :849-850 */
+  #homeAccount[hidden] { display:block !important; height:0; padding:0 0 20px; overflow:hidden; }
   #limitsBody { padding-top:8px; }                                                              /* :870 */
   .lim .lt { display:flex; justify-content:space-between; font-size:15px; padding:12px 0 4px; }  /* :1186-1190 15sp */
   .lim .lbar { height:8px; background:var(--track); border-radius:4px; overflow:hidden; }         /* :1192-1197 8dp */
@@ -139,7 +140,7 @@
   #homeVersion { font-size:12px; color:var(--dim); padding:4px 0; overflow-wrap:anywhere; }      /* :913-914 */
   #diagLink { font-size:13px; color:var(--dim); padding:6px 0 20px; display:block; }               /* :916-917 */
   #console { margin:0; max-height:40vh; overflow:auto; font:11px/1.35 var(--mono); white-space:pre-wrap; color:var(--hbody); background:var(--hcard); border-radius:10px; padding:6px 10px; }
-  #term { margin-top:16px; } #term .row { margin-top:8px; flex-wrap:nowrap; }
+  #diagBox { margin-top:16px; } #diagBox .row { margin-top:8px; flex-wrap:nowrap; }
 
   /* ---------- chat (ChatActivity.buildUi, :148-250) ---------- */
   #chat .top { padding:6px 8px 2px 4px; }                                                         /* :155 */
@@ -166,6 +167,13 @@
   #input::placeholder { color:var(--dim); }
   #chatGate { font-size:12px; color:var(--dim); text-align:center; padding:0 16px; } #chatGate:empty { display:none; }
 
+
+  /* ---------- terminal (TuiActivity.java:98-110: ESC TAB CTRL / ← ↑ ↓ → ⏎ PASTE key row) ---------- */
+  #termTitle { font-size:16px; font-weight:700; flex:1; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  #xterm { flex:1; min-height:0; padding:4px 4px 0; overflow:hidden; }
+  #keys { display:flex; gap:6px; padding:6px 8px 8px; overflow-x:auto; -webkit-overflow-scrolling:touch; flex:none; }
+  #keys button { flex:none; font:13px var(--mono); background:var(--chip); color:var(--fg); border-radius:14px; padding:8px 12px; min-width:44px; touch-action:manipulation; }
+  #keys button.on { background:var(--fg); color:#000; }
   /* ---------- dialog (AlertDialog.setItems) ---------- */
   #sheet { position:fixed; inset:0; background:rgba(0,0,0,.55); display:flex; align-items:center; justify-content:center; padding:24px; z-index:10; }
   #sheet .box { background:#2b2b2d; border-radius:18px; width:100%; max-width:340px; padding:18px 0 8px; box-shadow:0 10px 40px rgba(0,0,0,.5); }
@@ -187,7 +195,7 @@
     <ul id="steps">
       <li id="st-engine">Engine<span class="t"></span></li><li id="st-linux">Linux<span class="t"></span></li>
       <li id="st-codex">Codex<span class="t"></span></li><li id="st-net">Relay<span class="t"></span></li>
-      <li id="st-account">Account<span class="t"></span></li></ul>
+      <li id="st-account">Account<span class="t"></span></li><li id="st-tmux">tmux<span class="t"></span></li></ul>
     <div id="stepText"></div>
     <div id="wstatus"><span class="spin" id="wspin"></span><span id="wstatusText">Preparing Linux…</span></div>
     <div class="note" id="nojspi" hidden><b>This needs iOS 27 or newer.</b><br><span class="dim">PWA Codex runs real Linux in the page, which needs
@@ -268,7 +276,7 @@
     <div id="homeTokens"></div>
     <div id="homeVersion"></div>
     <button id="diagLink">Run diagnostics</button>
-    <section id="term" hidden><pre id="console"></pre>
+    <section id="diagBox" hidden><pre id="console"></pre>
       <div class="row"><input type="text" id="termIn" placeholder="shell command" autocapitalize="off" spellcheck="false"><button class="pill" id="termRun">Run</button></div></section>
   </div></div>
 </section>
@@ -282,6 +290,15 @@
   <div id="statusLine"></div>
   <div id="chatGate"></div>
   <div id="composer"><textarea id="input" placeholder="Ask Codex…" rows="1"></textarea><button class="pill white" id="send" disabled>Send</button></div>
+</section>
+
+<!-- ===================== terminal (TuiActivity: xterm + key row) ===================== -->
+<section class="view" id="term" hidden>
+  <div class="top" style="padding:6px 8px 2px 4px"><button class="back" id="termBack" aria-label="Back" style="padding:0 10px 4px 12px">‹</button>
+    <div id="termTitle">Terminal</div><button class="chip" id="termPick">Switch ▾</button></div>
+  <div id="xterm"></div>
+  <div id="keys"><button id="kEsc">ESC</button><button id="kTab">TAB</button><button id="kCtrl">CTRL</button><button id="kSlash">/</button>
+    <button id="kLeft">←</button><button id="kUp">↑</button><button id="kDown">↓</button><button id="kRight">→</button><button id="kEnter">⏎</button><button id="kPaste">PASTE</button></div>
 </section>
 
 <div id="sheet" hidden><div class="box"><h3 id="sheetTitle"></h3><div id="sheetItems"></div><button class="cancel" id="sheetCancel">Cancel</button></div></div>

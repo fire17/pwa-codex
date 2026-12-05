@@ -10,7 +10,7 @@ const qs = new URLSearchParams(location.search);
 const S = (window.pwaState = { stage: 'start', steps: {}, diag: {}, codexSource: null, signedIn: null, errors: [] });
 
 // ---------- screens (1:1 with the Mobile Codex APK: welcome/accounts · home · chat) ----------
-const SCREENS = { welcome: '#welcome', home: '#home', chat: '#chat' };
+const SCREENS = { welcome: '#welcome', home: '#home', chat: '#chat', term: '#term' };
 function show(name) {
   S.screen = name;
   for (const [k, sel] of Object.entries(SCREENS)) $(sel).hidden = k !== name;
@@ -28,8 +28,8 @@ addEventListener('orientationchange', () => setTimeout(fitViewport, 300));
 fitViewport();
 
 // ---------- progressive setup (APK welcome status line + PWA-only stage chips) ----------
-const STEPS = [['engine', 'Engine'], ['linux', 'Linux'], ['codex', 'Codex'], ['net', 'Relay'], ['account', 'Account']];
-const STEP_RUN = { engine: 'Starting engine…', linux: 'Preparing Linux…', codex: 'Installing Codex…', net: 'Finding the internet relay…', account: 'Checking your account…' };
+const STEPS = [['engine', 'Engine'], ['linux', 'Linux'], ['codex', 'Codex'], ['net', 'Relay'], ['account', 'Account'], ['tmux', 'tmux']];
+const STEP_RUN = { engine: 'Starting engine…', linux: 'Preparing Linux…', codex: 'Installing Codex…', net: 'Finding the internet relay…', account: 'Checking your account…', tmux: 'Preparing tmux…' };
 function step(k, state, text) {
   S.steps[k] = { state, text };
   const li = document.getElementById('st-' + k);
@@ -58,7 +58,7 @@ function renderGates() {
 }
 function diag() {
   const d = S.diag;
-  const line = [S.codexVersion, `build ${BUILD}`, d.relay && `relay ${d.relay}`, d.disk && `disk ${d.disk}`, d.ram && `RAM ${d.ram} MiB`,
+  const line = [S.codexVersion, `build ${BUILD}`, d.relay && `relay ${d.relay}`, d.disk && `disk ${d.disk}`, d.ram && `RAM ${d.ram} MiB`, S.vm && `turns ≤${turnCap()}`,
     `COI ${self.crossOriginIsolated ? 'on' : 'off'}`, d.authBackup && `auth ${d.authBackup}`, d.boot && `boot ${d.boot} ms`,
     d.codexInstallMs && `codex ${d.codexFrom} ${(d.codexInstallMs / 1000).toFixed(1)} s`].filter(Boolean).join(' · ');
   $('#diag').textContent = line; $('#wversion').textContent = line; $('#homeVersion').textContent = line;
@@ -75,9 +75,9 @@ function letters(s) {
   let out = ''; for (const p of local.split(/[._\-\s]+/)) { if (!p) continue; out += [...p][0]; if ([...out].length >= 2) break; }
   return (out || [...local][0]).toUpperCase();
 }
-function avatar(el, key, px) {
-  const t = letters(key); el.textContent = t;
-  el.style.background = hsv(((javaHash(key || '') % 360) + 360) % 360, 0.45, 0.62);
+function avatar(el, label, px, key) {
+  const t = letters(label); el.textContent = t;
+  el.style.background = hsv(((javaHash(key || label || '') % 360) + 360) % 360, 0.45, 0.62);
   el.style.fontSize = Math.round(px * ([...t].length > 1 ? 0.38 : 0.46)) + 'px';
 }
 function sheet(title, items, onPick, sel = -1) {
@@ -197,6 +197,7 @@ async function boot() {
   await restoreAuth();
   await refreshLogin();
   S.stage = 'ready'; renderSetup(); diag();
+  if (ENGINE === 'tui') ensureTmux();
 }
 window.pwaCodex = { sh: (cmd, o) => sh(cmd, o), get vm() { return S.vm; } };
 function sh(cmd, o = {}) { return S.vm.exec('sh', ['-c', cmd], { timeout: 60000, ...o }); }
@@ -303,14 +304,23 @@ async function refreshLogin() {
   if (!S.signedIn && S.screen !== 'welcome' && was) show('welcome');
   renderSetup();
 }
+// account/read -> {email, name, plan, userId}; plan falls back to the rate-limit snapshot's planType (Usage.java:75-88).
+function parseAccount(acctMsg, rlMsg) {
+  const a = acctMsg && acctMsg.result && acctMsg.result.account;
+  const snap = rlMsg && rlMsg.result && rlMsg.result.rateLimits;
+  const str = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
+  return { email: str(a && a.email), name: str(a && (a.name || a.displayName)), plan: str(a && a.planType) || str(snap && snap.planType),
+    userId: str(a && (a.userId || a.id)) || str(acctMsg && acctMsg.result && acctMsg.result.userId) };
+}
 function renderAccount() {   // APK home header: one name line (22sp) + one account line (14sp) only when it adds something
-  const a = S.limits && S.limits.acct, email = a && a.email, name = a && (a.name || a.displayName), plan = a && a.planType;
+  const a = S.account || {};
   const cap = (s) => (s ? s[0].toUpperCase() + s.slice(1) : '');
-  const title = email || name || 'ChatGPT account';
-  avatar($('#acctPic'), title, 40); avatar($('#homePic'), title, 36);
+  const title = a.email || a.name || 'ChatGPT account';
+  const key = a.userId || a.email || title;   // Avatar.initials: color from userId, else email (Avatar.java:232)
+  avatar($('#acctPic'), title, 40, key); avatar($('#homePic'), title, 36, key);
   $('#acctName').textContent = title; $('#homeName').textContent = title;
-  $('#acctMeta').textContent = plan ? cap(plan) + ' plan' : S.limits ? 'limits unavailable' : 'Checking…';
-  const line = [plan && cap(plan) + ' plan', name && email ? name : ''].filter(Boolean).join(' · ');
+  $('#acctMeta').textContent = a.plan ? cap(a.plan) + ' plan' : S.limits ? 'limits unavailable' : 'Checking…';
+  const line = [a.plan && cap(a.plan) + ' plan', a.name && a.email ? a.name : ''].filter(Boolean).join(' · ');
   $('#homeAccount').textContent = line; $('#homeAccount').hidden = !line;
 }
 
@@ -384,7 +394,7 @@ async function refreshLimits() {
     const r = await appServer([['acct', 'account/read', {}], ['rl', 'account/rateLimits/read', { excludeResetCreditDetails: true }]]);
     const snap = r.rl && r.rl.result && r.rl.result.rateLimits;
     const acct = r.acct && r.acct.result && r.acct.result.account;
-    S.limits = { snap, acct, at: Date.now() };
+    S.limits = { snap, acct, at: Date.now() }; S.account = parseAccount(r.acct, r.rl);
     renderAccount();
     const rows = [fmtWindow(snap && snap.primary, '5-hour'), fmtWindow(snap && snap.secondary, 'Weekly')].filter(Boolean);
     const box = $('#limitsBody'); box.textContent = '';
@@ -565,7 +575,9 @@ function ago(t) {   // DateUtils.getRelativeTimeSpanString(…, MINUTE_IN_MILLIS
   const d = Math.floor(h / 24); if (d < 7) return d === 1 ? 'Yesterday' : d + ' days ago';
   return new Date(t).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 }
-const GLYPH = { running: '●', error: '✗', starting: '◌', closed: '○' };   // Ui.glyph (Ui.java:69-78); idle/done → ✓
+const GLYPH = { running: '●', error: '✗', starting: '◌', waiting: '◌', closed: '○' };   // Ui.glyph (Ui.java:69-78); idle/done → ✓
+const ENGINE = qs.get('engine') === 'exec' ? 'exec' : 'tui';   // tmux TUI by default (Android Simple); exec as an escape hatch
+function useTui(c) { return (c.engine || ENGINE) === 'tui' && S.steps.tmux && S.steps.tmux.state === 'ok'; }
 function newConvObj(o = {}) {
   const now = Date.now();
   return { id: now.toString(36) + Math.random().toString(36).slice(2, 6), title: o.title || 'New chat', sessionId: o.sessionId || null,
@@ -581,7 +593,8 @@ let saveTimer = 0, saveChain = Promise.resolve();
 async function flushConvs() {
   if (!S.vm || !C.loaded) return;
   const meta = C.list.map((c) => ({ id: c.id, title: c.title, sessionId: c.sessionId || null, state: c.state, closed: !!c.closed,
-    createdAt: c.createdAt, lastAt: c.lastAt, preview: c.preview || '', error: c.error || '', model: c.model || null, effort: c.effort || null, expanded: !!c.expanded }));
+    createdAt: c.createdAt, lastAt: c.lastAt, preview: c.preview || '', error: c.error || '', model: c.model || null, effort: c.effort || null, expanded: !!c.expanded,
+    engine: c.engine || null, rollout: c.rollout || null, rollOff: c.rollOff || 0, seenTs: c.seenTs || null }));
   for (const c of C.list) if (c.dirty && c.items) { c.dirty = false; await writeGuest(`${STORE}/c/${c.id}.json`, JSON.stringify(c.items.slice(-500))); }
   await writeGuest(STORE + '/convs.json', JSON.stringify({ v: 1, convs: meta }));
   await sh('sync').catch(() => {}); await syncDisk(); S.diag.convSaved = new Date().toISOString();
@@ -595,7 +608,8 @@ async function loadConvs() {
   let j = null; try { j = JSON.parse(r.stdout); } catch {}
   C.list = ((j && j.convs) || []).filter((c) => c && /^[a-z0-9]{4,40}$/.test(c.id)).map((c) => ({ ...c, items: null, dirty: false }));
   let changed = false;
-  for (const c of C.list) if (c.state === 'running') { c.state = 'error'; c.error = 'Stopped: the app was closed or reloaded'; changed = true; }
+  for (const c of C.list) if (c.state === 'waiting') { c.state = 'idle'; changed = true; }
+  for (const c of C.list) if (c.state === 'running') { c.state = c.engine === 'tui' ? 'idle' : 'error'; c.error = c.engine === 'tui' ? '' : 'Stopped: the app was closed or reloaded'; changed = true; }
   const old = localStorage.getItem('pwa-codex-thread');   // the single chat of earlier builds becomes a conversation
   if (old && /^[0-9a-f-]{8,64}$/i.test(old) && !C.list.some((c) => c.sessionId === old)) { C.list.push(newConvObj({ title: 'Earlier chat', sessionId: old })); C.list[C.list.length - 1].items = null; changed = true; }
   C.loaded = true; S.diag.convs = C.list.length;
@@ -623,7 +637,7 @@ function convRow(c, past) {
   r.innerHTML = '<span class="g"></span><div class="cm"><div class="ct"></div><div class="cd"></div></div>';
   r.querySelector('.g').textContent = GLYPH[st] || '✓';
   r.querySelector('.ct').textContent = c.title;
-  const word = past ? 'closed' : st === 'error' ? 'error' : st;
+  const word = past ? 'closed' : st === 'waiting' ? `waiting — ${RUN.active} running` : st;
   const tail = st === 'error' && c.error ? c.error : c.preview;
   r.querySelector('.cd').textContent = [word, ago(c.lastAt)].filter(Boolean).join(' · ') + (tail ? ' · ' + tail : '');
   r.querySelector('.cd').title = new Date(c.lastAt).toLocaleString();
@@ -682,11 +696,29 @@ function renderChatState() {
   $('#chatTitle').textContent = c.title;
   $('#modelChip').textContent = (c.model || 'model') + ' ▾'; $('#effortChip').textContent = (c.effort || 'effort') + ' ▾';
   $('#expand').textContent = c.expanded ? '⊖' : '⊕'; $('#msgs').classList.toggle('expanded', !!c.expanded);
-  const s = c.state === 'running' ? '● ' + (c.activity || 'thinking…') : c.state === 'error' ? '✗ ' + (c.error || 'error') : c.state === 'starting' ? '◌ Starting Codex…' : '';
+  const s = c.state === 'waiting' ? `◌ waiting — ${RUN.active} running (limit ${turnCap()} for ${(S.vm && S.vm.memoryMiB) || '?'} MiB)` : c.state === 'running' ? '● ' + (c.activity || 'thinking…') : c.state === 'error' ? '✗ ' + (c.error || 'error') : c.state === 'starting' ? '◌ Starting Codex…' : '';
   $('#statusLine').textContent = s; $('#statusLine').dataset.state = c.state;
   renderGates();
 }
-function setState(c, s) { c.state = s; renderHome(); if (C.cur === c) renderChatState(); renderGates(); saveConvs(); }
+// Each codex turn peaks near 300 MB; the guest has S.vm.memoryMiB. Cap running turns so iOS never kills the tab.
+const RUN = { active: 0, waiters: [] };
+function turnCap() { const m = (S.vm && S.vm.memoryMiB) || 1024; return Math.max(1, Math.floor((m - 600) / 350)); }
+function acquireTurn(c) {
+  if (c.slot) return Promise.resolve(true);
+  if (RUN.active < turnCap()) { RUN.active++; c.slot = true; return Promise.resolve(true); }
+  setState(c, 'waiting');
+  return new Promise((res) => RUN.waiters.push({ c, res }));
+}
+function releaseTurn(c) {
+  if (c.slot) { c.slot = false; RUN.active = Math.max(0, RUN.active - 1); }
+  while (RUN.waiters.length && RUN.active < turnCap()) {
+    const w = RUN.waiters.shift();
+    if (w.c.closed) { w.res(false); continue; }
+    RUN.active++; w.c.slot = true; w.res(true);
+  }
+}
+function dropWaiter(c) { const i = RUN.waiters.findIndex((w) => w.c === c); if (i >= 0) RUN.waiters.splice(i, 1)[0].res(false); }
+function setState(c, s) { c.state = s; if (s !== 'running' && s !== 'waiting' && c.slot) releaseTurn(c); renderHome(); if (C.cur === c) renderChatState(); renderGates(); saveConvs(); }
 async function openConv(c) {
   C.cur = c; c.closed = false;
   if (c.state === 'done') setState(c, 'idle');
@@ -710,6 +742,8 @@ function stopTurn(c) {
 }
 function closeConv(c) {   // Close stops its Codex process; the chat moves to Past, ready to resume
   c.closed = true;
+  dropWaiter(c); if (c.state === 'waiting') c.state = 'idle';
+  if (c.engine === 'tui') closeTui(c);
   if (!stopTurn(c) && c.state === 'running') c.state = 'idle';
   if (C.cur === c) { C.cur = null; show('home'); }
   saveConvs(0); renderHome();
@@ -718,10 +752,10 @@ function resumeConv(c) { c.closed = false; saveConvs(0); openConv(c); }
 async function send() {
   const c = C.cur; if (!c) return;
   const text = $('#input').value.trim();
-  if (!text) { if (c.state === 'running') stopTurn(c); return; }   // empty + running: Send is Stop (ChatActivity.onSend)
+  if (!text) { if (c.state === 'running') { if (C.procs.has(c.id)) stopTurn(c); else stopTui(c); } return; }   // empty + running: Send is Stop (ChatActivity.onSend)
   if (c.state === 'running' || !S.signedIn) return;
   $('#input').value = ''; autoGrow();
-  await runTurn(c, text);
+  if (useTui(c)) await sendTui(c, text); else await runTurn(c, text);
 }
 // One turn = one `codex exec --json` process; a chat with a session id continues it with `codex exec resume <id>`.
 async function runTurn(c, text) {
@@ -729,6 +763,7 @@ async function runTurn(c, text) {
   addItem(c, 'user', text);
   if (!c.title || c.title === 'New chat' || c.title === 'Earlier chat') c.title = oneLine(text, 50);
   c.error = ''; c.stopped = false; c.failed = false; c.activity = 'thinking…';
+  if (!(await acquireTurn(c))) { setState(c, 'idle'); return; }
   setState(c, 'running');
   const args = ['exec', '--json', '--skip-git-repo-check', '-s', 'danger-full-access', '-c', 'approval_policy="never"'];
   if (c.model) args.push('-m', c.model);
@@ -817,9 +852,356 @@ window.pwaCodex.home = () => show('home');
 window.pwaCodex.show = (n) => show(n);
 // CI only: a dummy key + scratch CODEX_HOME for turns (never a real login), and a direct turn without the UI gate.
 window.pwaCodex.setTestEnv = (env) => { S.testEnv = env; };
+window.pwaCodex.parseAccount = (a, r) => parseAccount(a, r);
+window.pwaCodex.accountForTest = (acct) => { const keep = S.account; S.account = acct; renderAccount();
+  const out = { name: $('#homeName').textContent, line: $('#homeAccount').hidden ? '' : $('#homeAccount').textContent, card: $('#acctName').textContent, meta: $('#acctMeta').textContent, initials: $('#homePic').textContent };
+  S.account = keep; renderAccount(); return out; };
+window.pwaCodex.turnCap = () => ({ cap: turnCap(), ram: S.vm && S.vm.memoryMiB, active: RUN.active, waiting: RUN.waiters.length });
 window.pwaCodex.items = async (id) => { const c = C.list.find((x) => x.id === id); if (!c) return []; await loadItems(c); return c.items.map((x) => ({ c: x.c, t: String(x.t).slice(0, 400) })); };
 window.pwaCodex.runTurn = (id, text) => { const c = C.list.find((x) => x.id === id); return c ? runTurn(c, text) : null; };
 window.pwaCodex.flushConvs = () => { clearTimeout(saveTimer); return (saveChain = saveChain.then(flushConvs)); };
+
+// ---------- tmux (Android TmuxEngine): one tmux session per account ("mc"), one window per conversation ----------
+// tmux 3.7c + libevent + ncurses come from apk files mirrored in this site (sha256-pinned in build.json), installed
+// once into the persistent disk with apk (Alpine's signatures checked). No relay needed.
+const TMUX_SOCK = '/tmp/mc-tmux.sock', TMUX_CONF = '/etc/mc-tmux.conf', TSESS = 'mc';
+const TM = (window.pwaTmux = { ready: false, error: '', busy: null, holder: null, noDaemon: null });
+const tmux = (args) => 'tmux -S ' + TMUX_SOCK + ' ' + args;
+const q = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
+async function tmuxInstalled() { const r = await shT('command -v tmux >/dev/null && tmux -V', 10000); return r.exitCode === 0 && /tmux/.test(r.stdout) ? r.stdout.trim() : ''; }
+async function writeGuestBytes(path, bytes, user) {
+  const p = await S.vm.spawn('sh', ['-c', 'mkdir -p "${1%/*}" && cat > "$1"', 'sh', path], { pty: false, ...(user ? { user } : {}) });
+  p.stdout.cancel().catch(() => {}); p.stderr.cancel().catch(() => {});
+  const w = p.stdin.getWriter(); await w.write(bytes); await w.close(); await p.ended;
+}
+async function installTmux() {
+  let v = await tmuxInstalled();
+  if (!v) {
+    const pk = B.tmuxApks || [];
+    if (!pk.length) throw new Error('no tmux packages in this build');
+    const dir = '/tmp/mc-apk';
+    for (const [i, a] of pk.entries()) {
+      step('tmux', 'run', `downloading ${i + 1}/${pk.length}`);
+      const r = await fetch('apk/' + a.file + '?sha=' + a.sha256); if (!r.ok) throw new Error(a.file + ' ' + r.status);
+      await writeGuestBytes(dir + '/' + a.file, new Uint8Array(await r.arrayBuffer()), 'root');
+    }
+    step('tmux', 'run', 'installing…');
+    const sums = pk.map((a) => `${a.sha256}  ${dir}/${a.file}`).join('\n');
+    const r = await sh(`printf '%s\\n' ${q(sums)} | sha256sum -c - >/dev/null || { echo SHA; exit 7; }; ` +
+      `apk add --no-network ${pk.map((a) => dir + '/' + a.file).join(' ')} 2>&1 || apk add --no-network --allow-untrusted ${pk.map((a) => dir + '/' + a.file).join(' ')} 2>&1; ` +
+      `rm -f ${pk.map((a) => dir + '/' + a.file).join(' ')}; sync; tmux -V`, { user: 'root', timeout: 300000 });
+    S.diag.tmuxInstall = r.stdout.trim().split('\n').slice(-3).join(' | ');
+    v = await tmuxInstalled();
+    if (!v) throw new Error(/SHA/.test(r.stdout) ? 'tmux download damaged' : 'tmux install failed: ' + r.stdout.trim().split('\n').pop());
+    await syncDisk();
+  }
+  // Android's /etc/mc-tmux.conf (Stages.java:265-267); window-size follows the attached phone screen instead of manual.
+  await sh(`printf '%s\\n' 'set -g exit-empty off' 'set -g status off' 'set -g history-limit 20000' 'set -g default-terminal xterm-256color' ` +
+    `'set -g escape-time 10' 'set -g remain-on-exit on' 'set -g window-size latest' 'set -g mouse on' > ${TMUX_CONF}; chmod 644 ${TMUX_CONF}`, { user: 'root' });
+  return v;
+}
+async function tmuxAlive() { const r = await shT(tmux('has-session -t ' + TSESS + ' 2>/dev/null && echo ok'), 8000); return /ok/.test(r.stdout); }
+async function ensureTmux() {
+  if (TM.ready && await tmuxAlive()) return true;
+  if (TM.busy) return TM.busy;
+  TM.busy = (async () => {
+    try {
+      step('tmux', 'run', 'checking…');
+      const v = await installTmux();
+      if (TM.noDaemon == null) { const h = await shT('codex --help 2>&1', 15000); TM.noDaemon = /--no-daemon/.test(h.stdout); }
+      if (!(await tmuxAlive())) {
+        // The server stays in the foreground of a held process (-D), as Android's holder does.
+        await sh('rm -f ' + TMUX_SOCK);
+        TM.holder = await S.vm.spawn('sh', ['-c', 'unset NO_COLOR; exec tmux -S ' + TMUX_SOCK + ' -f ' + TMUX_CONF + ' -D'], { pty: false, env: { TERM: 'xterm-256color' } });
+        TM.holder.stdout.cancel().catch(() => {}); TM.holder.stderr.cancel().catch(() => {});
+        TM.holder.ended.then(() => { TM.ready = false; }).catch(() => { TM.ready = false; });
+        for (let i = 0; i < 40; i++) { if ((await shT('test -S ' + TMUX_SOCK + ' && echo up', 5000)).stdout.includes('up')) break; await new Promise((r) => setTimeout(r, 150)); }
+        const r = await sh(tmux(`new-session -d -s ${TSESS} -n main -x 100 -y 40 -c /home/user/work`) + '; echo rc=$?');
+        if (!(await tmuxAlive())) throw new Error('tmux server did not start: ' + r.stdout.trim());
+      }
+      TM.ready = true; TM.error = '';
+      step('tmux', 'ok', v);
+      startTuiPoll();
+      return true;
+    } catch (e) { TM.ready = false; TM.error = String(e && e.message || e); step('tmux', 'fail', TM.error + ' — tap to retry'); return false; }
+    finally { TM.busy = null; renderGates(); }
+  })();
+  return TM.busy;
+}
+window.pwaCodex.ensureTmux = () => ensureTmux();
+window.pwaCodex.launchTui = (id) => { const c = C.list.find((x) => x.id === id); return c ? launchTui(c).then(() => { startTuiPoll(); return true; }) : null; };
+window.pwaCodex.sendTui = (id, text) => { const c = C.list.find((x) => x.id === id); return c ? sendTui(c, text) : null; };
+window.pwaCodex.tmux = (args) => sh(tmux(args));
+
+// ---------- TUI engine (Android "Simple"): Codex TUI in window c<id>; the chat reads its rollout jsonl ----------
+const T = new Map();   // conv id -> { ready, since, pending: [], rollout, off, buf, pane, starting, restarts, turn: Set, calls: Map }
+const win = (c) => TSESS + ':c' + c.id;
+function tstate(c) { let t = T.get(c.id); if (!t) T.set(c.id, (t = { ready: false, since: Date.now(), pending: [], rollout: c.rollout || null, off: c.rollOff || 0, buf: '', pane: '', restarts: 0, turn: new Set(), calls: new Map(), echo: [] })); return t; }
+function codexTuiCmd(c) {
+  let s = 'unset NO_COLOR; cd /home/user/work 2>/dev/null; exec codex';
+  if (c.sessionId) s += ' resume ' + q(c.sessionId);
+  if (TM.noDaemon) s += ' --no-daemon';
+  if (c.model) s += ' -m ' + q(c.model);
+  if (c.effort) s += ' -c ' + q(`model_reasoning_effort="${c.effort}"`);
+  return s + ' -s danger-full-access -a never';
+}
+async function launchTui(c) {
+  const t = tstate(c);
+  if (t.starting) return t.starting;
+  t.starting = (async () => {
+    if (!(await ensureTmux())) throw new Error(TM.error || 'tmux not ready');
+    const live = (await shT(tmux(`list-windows -t ${TSESS} -F '#{window_name}'`), 8000)).stdout.split('\n').map((x) => x.trim()).filter((x) => /^c[a-z0-9]+$/.test(x) && x !== 'c' + c.id);
+    const idle = live.map((w) => C.list.find((x) => 'c' + x.id === w)).filter((x) => x && x.state !== 'running' && x.state !== 'waiting').sort((a, b) => (a.lastAt || 0) - (b.lastAt || 0));
+    for (let n = live.length; n >= turnCap() && idle.length; n--) { const o = idle.shift(); closeTui(o); S.diag.tuiEvicted = (S.diag.tuiEvicted || 0) + 1; }
+    t.ready = false; t.since = Date.now(); t.launchedAt = Date.now();
+    const env = Object.entries(S.testEnv || {}).map(([k, v]) => '-e ' + q(k + '=' + v)).join(' ');
+    const cmd = q(codexTuiCmd(c));
+    const r = await sh(tmux(`list-windows -t ${TSESS} -F '#{window_name}'`) + ` | grep -qx c${c.id} && ` +
+      tmux(`respawn-window -k ${env} -t ${win(c)} ${cmd}`) + ' || ' + tmux(`new-window -d ${env} -t ${TSESS}: -n c${c.id} -c /home/user/work ${cmd}`) + '; echo rc=$?');
+    if (!/rc=0/.test(r.stdout)) throw new Error("Couldn't start Codex: " + (r.stdout + r.stderr).trim());
+    c.engine = 'tui'; saveConvs();
+  })().finally(() => { t.starting = null; });
+  return t.starting;
+}
+async function sendTui(c, text) {
+  await loadItems(c);
+  const t = tstate(c);
+  addItem(c, 'user', text); t.echo.push(text.trim());
+  if (!c.title || c.title === 'New chat' || c.title === 'Earlier chat') c.title = oneLine(text, 50);
+  c.error = ''; c.activity = 'thinking…';
+  if (!(await acquireTurn(c))) { setState(c, 'idle'); return; }
+  t.firstSendAt = t.firstSendAt || Date.now();
+  setState(c, 'running');
+  try {
+    const alive = await tuiAlive(c);
+    if (!alive) { t.pending.push(text); await launchTui(c); }
+    else if (!t.ready) t.pending.push(text);
+    else await pasteTui(c, text);
+  } catch (e) { c.error = oneLine(String(e && e.message || e), 120); addItem(c, 'error', String(e && e.message || e)); setState(c, 'error'); }
+  pollTuiSoon();
+}
+async function tuiAlive(c) {
+  if (!TM.ready) return false;
+  const r = await shT(tmux(`list-panes -t ${win(c)} -F '#{pane_dead}' 2>/dev/null`), 8000);
+  return r.stdout.trim() === '0';
+}
+async function pasteTui(c, text) {
+  const w = win(c);
+  if (text.startsWith('/') && !text.includes('\n')) { await sh(tmux(`send-keys -t ${w} -l ${q(text)}`) + ' && sleep 0.3 && ' + tmux(`send-keys -t ${w} Enter`)); return; }
+  const p = await S.vm.spawn('sh', ['-c', tmux(`load-buffer -b in${c.id} -`) + ' && ' + tmux(`paste-buffer -p -d -b in${c.id} -t ${w}`) + ' && sleep 0.4 && ' + tmux(`send-keys -t ${w} Enter`)], { pty: false });
+  p.stdout.cancel().catch(() => {}); p.stderr.cancel().catch(() => {});
+  const wr = p.stdin.getWriter(); await wr.write(new TextEncoder().encode(text)); await wr.close(); await p.ended;
+}
+function stopTui(c) {   // Esc is Codex's interrupt (TmuxEngine.interrupt)
+  const t = tstate(c); t.pending = []; t.stopAt = Date.now();
+  sh(tmux(`send-keys -t ${win(c)} Escape`)).catch(() => {});
+  setTimeout(() => { if (t.stopAt && c.state === 'running') { t.stopAt = 0; addItem(c, 'info', "Codex didn't stop; restarting it."); launchTui(c).catch(() => {}); setState(c, 'idle'); } }, 5000);
+}
+function closeTui(c) { sh(tmux(`kill-window -t ${win(c)} 2>/dev/null`)).catch(() => {}); T.delete(c.id); }
+
+// polling: pane health + readiness + first-run prompts + rollout tail (TmuxEngine.poll/apply)
+let tuiTimer = 0, tuiBusy = false;
+function startTuiPoll() { if (!tuiTimer) tuiTimer = setTimeout(pollTui, 800); }
+function pollTuiSoon() { clearTimeout(tuiTimer); tuiTimer = setTimeout(pollTui, 300); }
+async function pollTui() {
+  tuiTimer = 0;
+  if (tuiBusy || !TM.ready) { if (TM.ready) startTuiPoll(); return; }
+  tuiBusy = true;
+  try {
+    const ls = await shT(tmux(`list-panes -s -t ${TSESS} -F '#{window_name}|#{pane_dead}|#{pane_dead_status}'`), 10000);
+    const found = new Map();
+    for (const line of ls.stdout.split('\n')) { const f = line.trim().split('|'); if (f.length >= 3 && /^c[a-z0-9]+$/.test(f[0])) found.set(f[0].slice(1), f); }
+    for (const [id, f] of found) {
+      const c = C.list.find((x) => x.id === id); if (!c) continue;
+      const t = tstate(c);
+      const needPane = !t.ready || f[1] === '1' || c.state === 'running' || (C.cur === c && S.screen === 'chat');
+      if (needPane) t.pane = (await shT(tmux(`capture-pane -p -t ${win(c)} -S -25`), 8000)).stdout.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+      if (f[1] === '1') {   // Codex exited: say why once, restart (resume keeps the conversation), stop after repeats
+        const why = t.pane.split('\n').map((s) => s.trim()).filter((s) => s && !/^Pane is dead/.test(s)).slice(-6).join('\n');
+        if (t.restarts >= 2) { if (c.state !== 'error') { c.error = 'Codex exits the same way every time'; addItem(c, 'error', 'Codex exited (status ' + f[2] + ')' + (why ? ':\n' + why : '')); setState(c, 'error'); } continue; }
+        t.restarts++; addItem(c, 'info', 'Codex exited (status ' + f[2] + '); restarting it…');
+        launchTui(c).catch((e) => addItem(c, 'error', String(e.message || e)));
+        continue;
+      }
+      if (autoAnswerTui(c, t)) continue;
+      if (!t.ready && (/Ask Codex|for shortcuts|› /.test(t.pane) || Date.now() - t.since > 45000)) {
+        t.ready = true;
+        const qd = t.pending.splice(0); for (const s of qd) await pasteTui(c, s);
+        if (!qd.length && c.state === 'starting') setState(c, 'idle');
+      }
+      await discoverRollout(c, t);
+      await readRollout(c, t);
+      if (t.firstSendAt && !t.rollout && Date.now() - t.firstSendAt > 20000 && !t.diagShown) {
+        t.diagShown = true; addItem(c, 'error', 'Diagnostics — no session file appeared yet. Screen:\n' + t.pane.split('\n').filter((s) => s.trim()).slice(-12).join('\n'));
+      }
+    }
+  } catch (e) { S.diag.tuiPollError = String(e && e.message || e); }
+  finally {
+    tuiBusy = false;
+    const active = C.list.some((c) => c.engine === 'tui' && !c.closed && (c.state === 'running' || !tstate(c).ready)) || S.screen === 'chat' || S.screen === 'term';
+    tuiTimer = setTimeout(pollTui, active ? 800 : 4000);
+  }
+}
+function autoAnswerTui(c, t) {   // TmuxEngine.autoAnswer: first-run screens swallow pasted text
+  const low = t.pane.toLowerCase(); let key = null, what = null;
+  if (/trust this folder|do you trust/.test(low)) { key = 'Enter'; what = 'Trusted the work folder'; }
+  else if (/update available/.test(low) && /skip/.test(low)) { key = 'Escape'; what = 'Skipped the update notice'; }
+  else if (/press enter to continue/.test(low)) { key = 'Enter'; what = 'Continued past a notice'; }
+  if (!key || t.answered === low.slice(-200)) return false;
+  t.answered = low.slice(-200);
+  sh(tmux(`send-keys -t ${win(c)} ${key}`)).catch(() => {});
+  addItem(c, 'info', what + ' for you.'); return true;
+}
+// Rollout: by session id, else the newest unclaimed rollout created after this conversation started (TmuxEngine.discover).
+async function discoverRollout(c, t) {
+  if (t.rollout || Date.now() - (t.lastDisc || 0) < 2000) return;
+  t.lastDisc = Date.now();
+  const home = (S.testEnv && S.testEnv.CODEX_HOME) || '/home/user/.codex';
+  const list = async (f) => (await shT(`find ${q(home + '/sessions')} -name ${q('rollout-*' + f + '*.jsonl')} -exec stat -c '%Y %n' {} + 2>/dev/null | sort -rn | head -40`, 10000)).stdout
+    .split('\n').map((x) => x.trim()).filter((x) => x.endsWith('.jsonl')).map((x) => [Number(x.slice(0, x.indexOf(' '))), x.slice(x.indexOf(' ') + 1)]);
+  const sid = c.sessionId || ((/session(?: id)?:?\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(t.pane) || [])[1]);
+  if (sid) { const b = await list(sid); if (b.length) { setRollout(c, t, b[0][1]); return; } if (c.sessionId) return; }
+  const claimed = new Set([...T.entries()].filter(([id]) => id !== c.id).map(([, o]) => o.rollout).filter(Boolean));
+  const since = Math.floor(((t.launchedAt || t.since) - 5000) / 1000);
+  for (const [mt, p] of await list('')) { if (mt < since) break; if (!claimed.has(p)) { setRollout(c, t, p); return; } }
+}
+function setRollout(c, t, p) {
+  if (c.rollout !== p) { c.rollOff = 0; t.off = 0; }
+  t.rollout = c.rollout = p; t.buf = '';
+  const m = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/.exec(p);
+  if (m && !c.sessionId) c.sessionId = m[1];
+  saveConvs();
+}
+async function readRollout(c, t) {
+  if (!t.rollout) return;
+  const r = await S.vm.exec('tail', ['-c', '+' + (t.off + 1), t.rollout], { encoding: 'buffer', timeout: 15000 }).catch(() => null);
+  if (!r || r.exitCode !== 0 || !r.stdout.length) return;
+  t.off += r.stdout.length; c.rollOff = t.off;
+  t.buf += new TextDecoder().decode(r.stdout);
+  let i, changed = false;
+  while ((i = t.buf.indexOf('\n')) >= 0) {
+    const line = t.buf.slice(0, i).trim(); t.buf = t.buf.slice(i + 1);
+    if (!line.startsWith('{')) continue;
+    let o; try { o = JSON.parse(line); } catch { continue; }
+    if (c.seenTs && o.timestamp && o.timestamp <= c.seenTs) continue;   // never re-show lines (resume may rewrite)
+    if (o.timestamp) c.seenTs = o.timestamp;
+    applyRollout(c, t, o); changed = true;
+  }
+  if (changed) saveConvs();
+}
+// RolloutParser.apply: legacy event_msg + paginated item_completed + response_item; one bubble per text and turn.
+function applyRollout(c, t, o) {
+  const p = o.payload || {}; const ty = o.type;
+  const assistant = (s) => { s = String(s || '').trim(); if (!s || t.turn.has('a:' + s)) return; t.turn.add('a:' + s); addItem(c, 'codex', s); };
+  const reasoning = (s) => { s = String(s || '').trim(); if (!s || t.turn.has('r:' + s)) return; t.turn.add('r:' + s); addItem(c, 'harness', s, '💭 reasoning'); };
+  const user = (s) => { s = String(s || '').trim(); if (!s) return; if (t.echo.length && t.echo[0] === s) { t.echo.shift(); return; } addItem(c, 'user', s); if (c.title === 'New chat') c.title = oneLine(s, 50); };
+  const join = (a) => (a || []).map((x) => x && (x.text || '')).filter(Boolean).join('');
+  if (ty === 'session_meta') { const m = p.meta || p; const id = m.id || m.session_id; if (id && !c.sessionId) c.sessionId = id; }
+  else if (ty === 'turn_context') { if (p.model) c.model = p.model; if (p.effort) c.effort = p.effort; if (C.cur === c) renderChatState(); }
+  else if (ty === 'compacted') addItem(c, 'info', 'Conversation compacted.');
+  else if (ty === 'event_msg') {
+    const e = p.type;
+    if (e === 'task_started' || e === 'turn_started') { t.turn.clear(); c.activity = 'thinking…'; if (c.state !== 'running') setState(c, 'running'); }
+    else if (e === 'task_complete' || e === 'turn_complete') { assistant(p.last_agent_message); t.stopAt = 0; turnDone(c); }
+    else if (e === 'turn_aborted') { t.stopAt = 0; addItem(c, 'info', 'Stopped.'); setState(c, 'idle'); }
+    else if (e === 'user_message') user(p.message);
+    else if (e === 'agent_message') assistant(p.message);
+    else if (e === 'agent_reasoning') reasoning(p.text);
+    else if (e === 'item_completed' && p.item) {
+      const it = p.item;
+      if (it.type === 'AgentMessage') assistant(join(it.content));
+      else if (it.type === 'UserMessage') user(join(it.content));
+      else if (it.type === 'Reasoning') reasoning((it.summary_text || []).join('\n\n'));
+      else if (it.type === 'Plan') addItem(c, 'harness', it.text || '', '☰ plan');
+    } else if (e === 'exec_command_begin') { c.activity = 'running `' + oneLine([].concat(p.command || []).join(' '), 40) + '`…'; if (C.cur === c) renderChatState(); }
+    else if (e === 'error' && p.message) { c.error = oneLine(p.message, 120); addItem(c, 'error', p.message); }
+  } else if (ty === 'response_item') {
+    if (p.type === 'message' && p.role === 'assistant') assistant(join(p.content));
+    else if (p.type === 'function_call' || p.type === 'custom_tool_call' || p.type === 'local_shell_call') {
+      let head = '⚙ ' + (p.name || p.type);
+      try { const a = JSON.parse(p.arguments || p.input || '{}'); const cmd = a.cmd || a.command; if (cmd) head = '$ ' + [].concat(cmd).join(' ').replace(/^bash -lc /, ''); } catch { if (p.input) head = '✎ ' + oneLine(p.input, 60); }
+      t.calls.set(p.call_id, head);
+    } else if (p.type === 'function_call_output' || p.type === 'custom_tool_call_output') {
+      const out = typeof p.output === 'string' ? p.output : (p.output && (p.output.content || p.output.output)) || JSON.stringify(p.output || '');
+      addItem(c, 'harness', String(out).slice(-6000), t.calls.get(p.call_id) || '⚙ tool');
+    }
+  }
+}
+function turnDone(c) {
+  c.activity = '';
+  const seen = C.cur === c && S.screen === 'chat' && document.visibilityState === 'visible';
+  setState(c, seen ? 'idle' : 'done');
+  if (!seen) notify('Codex finished', c.title);
+}
+
+// ---------- Terminal: xterm.js attached to the tmux window (current chat / main shell / other open chats) ----------
+const TT = { term: null, fit: null, pty: null, target: null, ctrl: false };
+function loadScript(src) { return new Promise((res, rej) => { const s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = () => rej(new Error('load ' + src)); document.head.appendChild(s); }); }
+async function xtermReady() {
+  if (window.Terminal && window.FitAddon) return;
+  if (!document.querySelector('link[data-xterm]')) { const l = document.createElement('link'); l.rel = 'stylesheet'; l.href = 'vendor/xterm.css'; l.dataset.xterm = '1'; document.head.appendChild(l); }
+  await loadScript('vendor/xterm.js'); await loadScript('vendor/addon-fit.js');
+}
+function termTargets() {
+  const t = [];
+  if (C.cur) t.push({ id: 'c' + C.cur.id, label: 'This chat: ' + oneLine(C.cur.title, 30), conv: C.cur });
+  t.push({ id: 'main', label: 'Main terminal (shell)' });
+  for (const c of C.list) if (!c.closed && c !== C.cur && c.engine === 'tui') t.push({ id: 'c' + c.id, label: oneLine(c.title, 34), conv: c });
+  return t;
+}
+async function openTerminal(target) {
+  S.prevScreen = S.screen === 'term' ? S.prevScreen : S.screen;
+  show('term');
+  $('#termTitle').textContent = 'Starting terminal…';
+  try {
+    await xtermReady();
+    if (!(await ensureTmux())) { $('#termTitle').textContent = 'tmux: ' + TM.error; return; }
+    target = target || (C.cur && S.prevScreen === 'chat' ? 'c' + C.cur.id : 'main');
+    const conv = /^c/.test(target) ? C.list.find((x) => 'c' + x.id === target) : null;
+    if (conv && !(await tuiAlive(conv))) { await launchTui(conv); startTuiPoll(); }
+    if (!TT.term) {
+      TT.term = new window.Terminal({ fontFamily: 'ui-monospace, Menlo, monospace', fontSize: 13, cursorBlink: true, scrollback: 5000,
+        theme: { background: '#0d0d0d', foreground: '#ececec', cursor: '#ececec', selectionBackground: '#303030' } });
+      TT.fit = new window.FitAddon.FitAddon(); TT.term.loadAddon(TT.fit);
+      TT.term.open($('#xterm'));
+      TT.term.onData((d) => { if (TT.ctrl && d.length === 1) { const ch = d.toUpperCase().charCodeAt(0); if (ch >= 64 && ch < 96) d = String.fromCharCode(ch - 64); TT.ctrl = false; $('#kCtrl').classList.remove('on'); } termWrite(d); });
+      new ResizeObserver(() => termFit()).observe($('#xterm'));
+    }
+    termFit();
+    if (!TT.pty) {
+      const { cols, rows } = TT.term;
+      TT.pty = await S.vm.spawn('tmux', ['-S', TMUX_SOCK, 'attach', '-t', TSESS + ':' + target], { cols, rows, env: { TERM: 'xterm-256color' } });
+      const p = TT.pty;
+      p.output.pipeTo(new WritableStream({ write: (b) => TT.term.write(b) })).catch(() => {});
+      p.ended.then(() => { if (TT.pty === p) { TT.pty = null; TT.term.write('\r\n[detached]\r\n'); } }).catch(() => {});
+    } else await sh(tmux(`select-window -t ${TSESS}:${target}`));
+    TT.target = target;
+    $('#termTitle').textContent = (termTargets().find((x) => x.id === target) || { label: target }).label;
+    setTimeout(() => { termFit(); TT.term.focus(); }, 50);
+  } catch (e) { $('#termTitle').textContent = 'Terminal failed: ' + (e && e.message || e); }
+}
+function termWrite(d) { if (TT.pty) { try { Promise.resolve(TT.pty.write(d)).catch(() => {}); } catch {} } }
+function termFit() {
+  if (!TT.term || S.screen !== 'term') return;
+  try { TT.fit.fit(); } catch {}
+  if (TT.pty && (TT.cols !== TT.term.cols || TT.rows !== TT.term.rows)) { TT.cols = TT.term.cols; TT.rows = TT.term.rows; try { TT.pty.resize(TT.cols, TT.rows); } catch {} }
+}
+function closeTerminal() {   // detach (the window keeps running in tmux)
+  const p = TT.pty; TT.pty = null; if (p) { try { p.close(); } catch { try { p.kill('HUP'); } catch {} } }
+  show(S.prevScreen === 'chat' && C.cur ? 'chat' : 'home');
+}
+function pickTerminal() { const ts = termTargets(); sheet('Terminal', ts.map((x) => x.label), (i) => openTerminal(ts[i].id), ts.findIndex((x) => x.id === TT.target)); }
+const KEYS = { kEsc: '\x1b', kTab: '\t', kSlash: '/', kLeft: '\x1b[D', kUp: '\x1b[A', kDown: '\x1b[B', kRight: '\x1b[C', kEnter: '\r' };
+for (const [id, seq] of Object.entries(KEYS)) $('#' + id).addEventListener('pointerdown', (e) => { e.preventDefault(); termWrite(seq); });
+$('#kCtrl').addEventListener('pointerdown', (e) => { e.preventDefault(); TT.ctrl = !TT.ctrl; $('#kCtrl').classList.toggle('on', TT.ctrl); TT.term && TT.term.focus(); });
+$('#kPaste').addEventListener('pointerdown', async (e) => { e.preventDefault(); try { termWrite(await navigator.clipboard.readText()); } catch {} });
+$('#termBack').onclick = closeTerminal;
+$('#termPick').onclick = pickTerminal;
+$('#termBtn').onclick = () => openTerminal(C.cur ? 'c' + C.cur.id : 'main');
+window.pwaCodex.openTerminal = (t) => openTerminal(t);
+window.pwaCodex.termText = () => { if (!TT.term) return ''; const b = TT.term.buffer.active; const out = []; for (let i = 0; i < b.length; i++) out.push(b.getLine(i).translateToString(true)); return out.join('\n'); };
+window.pwaCodex.termTarget = () => TT.target;
+window.pwaCodex.tui = (id) => { const c = C.list.find((x) => x.id === id); const t = c && T.get(c.id); return t ? { ready: t.ready, rollout: t.rollout, pane: t.pane.slice(-1500), engine: c.engine, state: c.state } : null; };
 
 // ---------- wiring ----------
 // "Sign in with ChatGPT" shows the explainer; "Continue to ChatGPT" (a tap, so window.open is allowed)
@@ -854,9 +1236,8 @@ $('#modelChip').onclick = () => pickModel();
 $('#effortChip').onclick = () => pickEffort();
 $('#expand').onclick = () => { const c = C.cur; if (!c) return; c.expanded = !c.expanded; saveConvs(); renderChatState(); };
 $('#gear').onclick = () => sheet('Settings', ['Run diagnostics', 'Sign out'], (i) => (i === 0 ? toggleDiag() : signOut()));
-function toggleDiag() { $('#term').hidden = !$('#term').hidden; if (!$('#term').hidden) $('#term').scrollIntoView({ block: 'start' }); }
+function toggleDiag() { $('#diagBox').hidden = !$('#diagBox').hidden; if (!$('#diagBox').hidden) $('#diagBox').scrollIntoView({ block: 'start' }); }
 $('#diagLink').onclick = toggleDiag;
-$('#termBtn').onclick = () => { show('home'); if ($('#term').hidden) toggleDiag(); $('#termIn').focus(); };
 $('#termRun').onclick = async () => { const c = $('#termIn').value; if (!c) return; log('\n$ ' + c + '\n'); const r = await sh(c).catch((e) => ({ stdout: '', stderr: String(e) })); log(r.stdout + r.stderr); };
 diag(); renderSetup(); show('welcome');
 boot().catch((e) => { S.errors.push(String(e && e.stack || e)); S.stage = 'error'; renderSetup(); log('\n[error] ' + (e && e.message) + '\n'); });
