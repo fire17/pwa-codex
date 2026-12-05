@@ -9,26 +9,85 @@ const $ = (s) => document.querySelector(s);
 const qs = new URLSearchParams(location.search);
 const S = (window.pwaState = { stage: 'start', steps: {}, diag: {}, codexSource: null, signedIn: null, errors: [] });
 
-// ---------- progressive setup UI ----------
-const STEPS = [['engine', 'Engine'], ['linux', 'Linux'], ['codex', 'Codex'], ['net', 'Network'], ['account', 'Account']];
+// ---------- screens (1:1 with the Mobile Codex APK: welcome/accounts · home · chat) ----------
+const SCREENS = { welcome: '#welcome', home: '#home', chat: '#chat' };
+function show(name) {
+  S.screen = name;
+  for (const [k, sel] of Object.entries(SCREENS)) $(sel).hidden = k !== name;
+  if (name === 'home') { renderHome(); if (S.signedIn && (!S.limits || Date.now() - S.limits.at > 60000)) refreshLimits(); }
+  renderGates();
+}
+// iPhone: keep the visible view the size of the visual viewport (keyboard, rotation).
+function fitViewport() {
+  const vv = window.visualViewport; if (!vv) return;
+  document.documentElement.style.setProperty('--vvh', vv.height + 'px');
+  document.querySelectorAll('.view').forEach((v) => { v.style.height = vv.height + 'px'; v.style.top = vv.offsetTop + 'px'; v.style.bottom = 'auto'; });
+}
+if (window.visualViewport) { visualViewport.addEventListener('resize', fitViewport); visualViewport.addEventListener('scroll', fitViewport); }
+addEventListener('orientationchange', () => setTimeout(fitViewport, 300));
+fitViewport();
+
+// ---------- progressive setup (APK welcome status line + PWA-only stage chips) ----------
+const STEPS = [['engine', 'Engine'], ['linux', 'Linux'], ['codex', 'Codex'], ['net', 'Relay'], ['account', 'Account']];
+const STEP_RUN = { engine: 'Starting engine…', linux: 'Preparing Linux…', codex: 'Installing Codex…', net: 'Finding the internet relay…', account: 'Checking your account…' };
 function step(k, state, text) {
   S.steps[k] = { state, text };
   const li = document.getElementById('st-' + k);
-  if (li) { li.dataset.state = state; li.querySelector('.t').textContent = text || ''; }
-  renderGates();
+  if (li) { li.dataset.state = state; li.querySelector('.t').textContent = text || ''; li.title = text || ''; }
+  renderSetup(); renderGates();
+}
+function renderSetup() {
+  const st = S.steps, fail = STEPS.find(([k]) => st[k] && st[k].state === 'fail' && k !== 'net'), run = STEPS.find(([k]) => st[k] && st[k].state === 'run');
+  let text, busy = false;
+  if (fail) text = fail[1] + ': ' + st[fail[0]].text;
+  else if (run) { busy = true; text = run[0] === 'codex' && /\d+%/.test(st.codex.text || '') ? 'Installing Codex… ' + st.codex.text.match(/\d+%/)[0] : STEP_RUN[run[0]]; }
+  else if (S.stage === 'ready') text = S.signedIn ? '1 account' : 'Ready';
+  else { busy = true; text = 'Preparing Linux…'; }
+  $('#wstatusText').textContent = text; $('#wspin').hidden = !busy;
+  const det = STEPS.map(([k, n]) => st[k] && st[k].state !== 'ok' && st[k].text ? n + ': ' + st[k].text : '').filter(Boolean);
+  $('#stepText').textContent = det.join(' · ');
 }
 function renderGates() {
   const ok = (k) => S.steps[k] && S.steps[k].state === 'ok';
   $('#signin').disabled = !(ok('codex') && S.vm && S.relay && S.relay.url);
-  $('#send').disabled = !(ok('codex') && S.signedIn && !S.busy);
-  $('#chatGate').textContent = !ok('codex') ? 'Setting up…' : S.relay && !S.relay.url ? 'Internet relay is offline: sign-in and chat need it.' : !S.signedIn ? 'Sign in to start chatting' : '';
+  const c = C.cur, running = c && c.state === 'running', typed = !!$('#input').value.trim();
+  $('#send').textContent = running && !typed ? 'Stop' : 'Send';
+  $('#send').disabled = running && !typed ? false : !(ok('codex') && S.signedIn && c && !running && typed);
+  $('#chatGate').textContent = !ok('codex') ? 'Setting up…' : S.relay && !S.relay.url ? 'Internet relay is offline: chat needs it.' : !S.signedIn ? 'Sign in to start chatting' : '';
+  $('#convLine').textContent = S.relay && !S.relay.url ? 'Internet relay is offline: chat needs it' : !ok('codex') ? 'Codex: ' + ((S.steps.codex && S.steps.codex.text) || 'preparing…') : '';
 }
 function diag() {
   const d = S.diag;
-  $('#diag').textContent = [`build ${BUILD}`, d.ram && `RAM ${d.ram} MiB`, d.disk && `disk ${d.disk}`, `COI ${self.crossOriginIsolated ? 'on' : 'off'}`,
-    d.relay && `net ${d.relay}`, d.authBackup && `auth ${d.authBackup}`, d.boot && `boot ${d.boot} ms`, d.codexInstallMs && `codex ${d.codexFrom} ${(d.codexInstallMs / 1000).toFixed(1)} s`].filter(Boolean).join(' · ');
+  const line = [S.codexVersion, `build ${BUILD}`, d.relay && `relay ${d.relay}`, d.disk && `disk ${d.disk}`, d.ram && `RAM ${d.ram} MiB`,
+    `COI ${self.crossOriginIsolated ? 'on' : 'off'}`, d.authBackup && `auth ${d.authBackup}`, d.boot && `boot ${d.boot} ms`,
+    d.codexInstallMs && `codex ${d.codexFrom} ${(d.codexInstallMs / 1000).toFixed(1)} s`].filter(Boolean).join(' · ');
+  $('#diag').textContent = line; $('#wversion').textContent = line; $('#homeVersion').textContent = line;
 }
 const log = (m) => { const p = $('#console'); p.textContent = (p.textContent + m).slice(-40000); };
+
+// ---------- account picture: initials circle exactly as Avatar.initials (Avatar.java:230-248) ----------
+function javaHash(s) { let h = 0; for (let i = 0; i < s.length; i++) h = (Math.imul(31, h) + s.charCodeAt(i)) | 0; return h; }
+function hsv(h, s, v) { const f = (n) => { const k = (n + h / 60) % 6; return Math.round((v - v * s * Math.max(0, Math.min(k, 4 - k, 1))) * 255); }; return `rgb(${f(5)},${f(3)},${f(1)})`; }
+function letters(s) {
+  if (!s || !s.trim()) return '?';
+  let local = s.trim(); const at = local.indexOf('@'); if (at > 0) local = local.slice(0, at);
+  const plus = local.indexOf('+'); if (plus > 0) local = local.slice(0, plus);
+  let out = ''; for (const p of local.split(/[._\-\s]+/)) { if (!p) continue; out += [...p][0]; if ([...out].length >= 2) break; }
+  return (out || [...local][0]).toUpperCase();
+}
+function avatar(el, key, px) {
+  const t = letters(key); el.textContent = t;
+  el.style.background = hsv(((javaHash(key || '') % 360) + 360) % 360, 0.45, 0.62);
+  el.style.fontSize = Math.round(px * ([...t].length > 1 ? 0.38 : 0.46)) + 'px';
+}
+function sheet(title, items, onPick, sel = -1) {
+  $('#sheetTitle').textContent = title; const box = $('#sheetItems'); box.textContent = '';
+  items.forEach((t, i) => { const b = document.createElement('button'); b.className = 'opt' + (i === sel ? ' on' : ''); b.textContent = t;
+    b.onclick = () => { $('#sheet').hidden = true; onPick(i); }; box.appendChild(b); });
+  $('#sheet').hidden = false;
+}
+$('#sheetCancel').onclick = () => { $('#sheet').hidden = true; };
+$('#sheet').onclick = (e) => { if (e.target.id === 'sheet') $('#sheet').hidden = true; };
 
 // ---------- keep-alive (mc-bgtest: looping near-silent <audio>, started inside a tap) ----------
 function silentWav() {
@@ -133,10 +192,11 @@ async function boot() {
   S.diag.boot = Math.round(performance.now() - t0); diag();
   step('linux', 'ok', 'Alpine ' + ready.stdout.trim());
   S.stage = 'linux';
+  await loadConvs();
   await runCodexStep();
   await restoreAuth();
   await refreshLogin();
-  S.stage = 'ready';
+  S.stage = 'ready'; renderSetup(); diag();
 }
 window.pwaCodex = { sh: (cmd, o) => sh(cmd, o), get vm() { return S.vm; } };
 function sh(cmd, o = {}) { return S.vm.exec('sh', ['-c', cmd], { timeout: 60000, ...o }); }
@@ -234,9 +294,23 @@ async function refreshLogin() {
   const was = S.signedIn;
   S.signedIn = r.exitCode === 0;
   step('account', S.signedIn ? 'ok' : 'idle', S.signedIn ? (r.stdout + r.stderr).trim().split('\n').pop() : 'not signed in');
-  $('#signinCard').hidden = S.signedIn; $('#signout').hidden = !S.signedIn; $('#limits').hidden = !S.signedIn;
+  $('#signinCard').hidden = S.signedIn; $('#acctCard').hidden = !S.signedIn;
+  $('#subtitle').textContent = S.signedIn ? 'Your accounts' : 'Codex, running on your phone.';
+  renderAccount();
   if (S.signedIn) { refreshLimits(); backupAuth(); }
   if (S.signedIn && was === false) notify('Signed in to Codex', 'You can go back to PWA Codex now.');
+  if (S.signedIn && S.screen === 'welcome' && !S.autoHomed) { S.autoHomed = true; show('home'); }
+  if (!S.signedIn && S.screen !== 'welcome' && was) show('welcome');
+  renderSetup();
+}
+function renderAccount() {
+  const a = S.limits && S.limits.acct, email = a && a.email, plan = a && a.planType;
+  const key = email || 'ChatGPT account';
+  avatar($('#acctPic'), key, 40); avatar($('#homePic'), key, 36);
+  $('#acctName').textContent = email || 'ChatGPT account'; $('#homeName').textContent = email || 'ChatGPT account';
+  const cap = (s) => (s ? s[0].toUpperCase() + s.slice(1) : '');
+  $('#acctMeta').textContent = plan ? cap(plan) + ' plan' : S.limits ? 'limits unavailable' : 'Checking…';
+  $('#homeAccount').textContent = [plan && cap(plan) + ' plan', email].filter(Boolean).join(' · ') || 'ChatGPT account';
 }
 
 // ---------- auth backup: ~/.codex/auth.json mirrored to this origin's IndexedDB (never logged or shown) ----------
@@ -283,33 +357,45 @@ async function appServer(calls, timeoutMs = 60000) {
   } finally { clearTimeout(timer); try { await w.close(); } catch {} try { p.kill('TERM'); } catch {} pump.catch(() => {}); }
 }
 
-// ---------- home: usage limits (5-hour + weekly) ----------
-function fmtWindow(w) {
+// ---------- usage limits (MainActivity.showUsage/addWindow/miniBar) ----------
+function fmtWindow(w, fallback) {
   if (!w) return null;
   const mins = w.windowDurationMins ?? w.windowMins;
-  const name = mins === 300 ? '5-hour' : mins === 10080 ? 'Weekly' : mins ? mins + ' min' : 'Limit';
+  const name = mins === 300 ? '5-hour' : mins === 10080 ? 'Weekly' : mins > 0 ? (mins % 1440 === 0 ? mins / 1440 + '-day' : mins % 60 === 0 ? mins / 60 + '-hour' : mins + '-min') : fallback;
   let reset = '';
   if (w.resetsAt) { const m = Math.max(0, Math.round((w.resetsAt * 1000 - Date.now()) / 60000)); reset = m >= 1440 ? `resets in ${Math.floor(m / 1440)} d ${Math.floor((m % 1440) / 60)} h` : `resets in ${Math.floor(m / 60)} h ${m % 60} m`; }
   return { name, used: Math.round(w.usedPercent || 0), reset };
 }
+const barColor = (u) => (u >= 90 ? 'var(--red)' : u >= 70 ? 'var(--amber)' : 'var(--green)');   // MainActivity.java:452-454
 async function refreshLimits() {
-  $('#limitsBody').textContent = 'Loading limits…';
+  if (S.limitsBusy) return; S.limitsBusy = true;
+  $('#limitsRefresh').disabled = true; $('#limitsRefresh').textContent = '…'; $('#limitsUpdated').textContent = 'Checking limits…';
   try {
     const r = await appServer([['acct', 'account/read', {}], ['rl', 'account/rateLimits/read', { excludeResetCreditDetails: true }]]);
     const snap = r.rl && r.rl.result && r.rl.result.rateLimits;
     const acct = r.acct && r.acct.result && r.acct.result.account;
     S.limits = { snap, acct, at: Date.now() };
-    const rows = [fmtWindow(snap && snap.primary), fmtWindow(snap && snap.secondary)].filter(Boolean);
+    renderAccount();
+    const rows = [fmtWindow(snap && snap.primary, '5-hour'), fmtWindow(snap && snap.secondary, 'Weekly')].filter(Boolean);
     const box = $('#limitsBody'); box.textContent = '';
-    if (acct && (acct.email || acct.planType)) { const a = document.createElement('div'); a.className = 'acct'; a.textContent = [acct.email, acct.planType].filter(Boolean).join(' · '); box.appendChild(a); }
-    if (!rows.length) { box.appendChild(Object.assign(document.createElement('div'), { textContent: (r.rl && r.rl.error && r.rl.error.message) || 'No limits reported yet.' })); return; }
-    for (const w of rows) {
+    const mini = $('#acctBars'); mini.textContent = '';
+    if (!rows.length) box.appendChild(Object.assign(document.createElement('div'), { className: 'dim', style: 'font-size:14px', textContent: r.rl && r.rl.error ? "Couldn't read limits: " + oneLine(r.rl.error.message, 120) : 'No limit data reported.' }));
+    rows.forEach((w, i) => {
       const d = document.createElement('div'); d.className = 'lim';
-      d.innerHTML = '<div class="lt"><span></span><span class="ld"></span></div><div class="bar"><i></i></div>';
-      d.querySelector('span').textContent = `${w.name}: ${w.used}% used`; d.querySelector('.ld').textContent = w.reset;
-      d.querySelector('i').style.width = Math.min(100, w.used) + '%'; box.appendChild(d);
-    }
-  } catch (e) { $('#limitsBody').textContent = 'Limits unavailable: ' + (e && e.message || e); }
+      d.innerHTML = '<div class="lt"><span></span><span></span></div><div class="lbar"><i></i></div>' + (w.reset ? '<div class="ld"></div>' : '');
+      const s = d.querySelectorAll('.lt span'); s[0].textContent = w.name; s[1].textContent = w.used + '% used';
+      if (w.reset) d.querySelector('.ld').textContent = w.reset;
+      const bar = d.querySelector('i'); bar.style.width = Math.min(100, w.used) + '%'; bar.style.background = barColor(w.used);
+      box.appendChild(d);
+      const m = document.createElement('div'); m.className = 'mini';
+      m.innerHTML = '<span class="l"></span><span class="bar"><i></i></span><span class="p"></span>';
+      m.querySelector('.l').textContent = i ? 'Week' : '5h'; m.querySelector('.p').textContent = w.used + '%';
+      const mb = m.querySelector('i'); mb.style.width = Math.min(100, w.used) + '%'; mb.style.background = barColor(w.used);
+      mini.appendChild(m);
+    });
+    $('#limitsUpdated').textContent = 'As of ' + new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  } catch (e) { $('#limitsBody').textContent = "Couldn't read limits: " + (e && e.message || e); $('#limitsUpdated').textContent = ''; }
+  finally { S.limitsBusy = false; $('#limitsRefresh').disabled = false; $('#limitsRefresh').textContent = 'Refresh'; }
 }
 
 // ---------- notifications (asked before sign-in, used when it completes) ----------
@@ -339,7 +425,7 @@ function loginUi(phase, msg) {
   $('#pasteBox').hidden = !S.showManual || !['waiting', 'back'].includes(phase);
   $('#authLink').hidden = !(['waiting', 'back'].includes(phase) && S.authUrl);
   $('#signin').textContent = phase === 'expired' ? 'Sign-in expired — tap to restart' : ['waiting', 'back', 'completing'].includes(phase) ? 'Start over' : 'Sign in with ChatGPT';
-  $('#signin').className = ['waiting', 'back', 'completing'].includes(phase) ? '' : 'primary';
+  $('#signin').className = 'pill big' + (['waiting', 'back', 'completing'].includes(phase) ? '' : ' primary');
   $('#loginStatus').textContent = LOGIN_STATUS[phase] || '';
   $('#loginStatus').dataset.phase = phase;
   if (msg !== undefined) $('#loginMsg').textContent = msg;
@@ -453,48 +539,271 @@ addEventListener('focus', onReturn);
 
 window.pwaCodex.forwardCallback = forwardCallback; window.pwaCodex.loginState = () => ({ phase: S.loginPhase, state: S.loginState, pid: S.loginPid, url: S.authUrl, lastForward: S.lastForward });
 
-// ---------- chat (codex exec --json, resumed by thread id) ----------
-const conv = { thread: localStorage.getItem('pwa-codex-thread') || null };
-function bubble(cls, text) {
-  const d = document.createElement('div'); d.className = 'msg ' + cls; d.textContent = text;
-  $('#msgs').appendChild(d); d.scrollIntoView({ block: 'end' }); return d;
+// ---------- conversations: home list + one Codex process per running chat (Mobile Codex parity) ----------
+// Saved on the data disk: ~/.pwa/convs.json (list + state) and ~/.pwa/c/<id>.json (that chat's items).
+// States: running (a codex process works on it) · idle · done (finished while you were elsewhere) · error.
+const STORE = '/home/user/.pwa';
+const C = (window.pwaConvs = { list: [], loaded: false, cur: null, procs: new Map(), models: [] });
+const oneLine = (s, n = 60) => { s = String(s || '').replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n - 1) + '…' : s; };
+function ago(t) {   // DateUtils.getRelativeTimeSpanString(…, MINUTE_IN_MILLIS) as in Ui.ago
+  if (!t) return '';
+  const m = Math.floor(Math.max(0, Date.now() - t) / 60000);
+  if (m < 1) return 'just now';
+  if (m < 60) return m + (m === 1 ? ' minute ago' : ' minutes ago');
+  const h = Math.floor(m / 60); if (h < 24) return h + (h === 1 ? ' hour ago' : ' hours ago');
+  const d = Math.floor(h / 24); if (d < 7) return d === 1 ? 'Yesterday' : d + ' days ago';
+  return new Date(t).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 }
+const GLYPH = { running: '●', error: '✗', starting: '◌', closed: '○' };   // Ui.glyph (Ui.java:69-78); idle/done → ✓
+function newConvObj(o = {}) {
+  const now = Date.now();
+  return { id: now.toString(36) + Math.random().toString(36).slice(2, 6), title: o.title || 'New chat', sessionId: o.sessionId || null,
+    state: 'idle', closed: false, createdAt: now, lastAt: now, preview: '', error: '', model: null, effort: null, items: [], dirty: true };
+}
+async function writeGuest(path, text) {
+  const p = await S.vm.spawn('sh', ['-c', 'mkdir -p "${1%/*}" && cat > "$1.tmp" && mv "$1.tmp" "$1"', 'sh', path], { pty: false });
+  p.stdout.cancel().catch(() => {}); p.stderr.cancel().catch(() => {});
+  const w = p.stdin.getWriter(); await w.write(new TextEncoder().encode(text)); await w.close();
+  const e = await p.ended; if (e && e.code) throw new Error('write ' + path + ' exit ' + e.code);
+}
+let saveTimer = 0, saveChain = Promise.resolve();
+async function flushConvs() {
+  if (!S.vm || !C.loaded) return;
+  const meta = C.list.map((c) => ({ id: c.id, title: c.title, sessionId: c.sessionId || null, state: c.state, closed: !!c.closed,
+    createdAt: c.createdAt, lastAt: c.lastAt, preview: c.preview || '', error: c.error || '', model: c.model || null, effort: c.effort || null, expanded: !!c.expanded }));
+  for (const c of C.list) if (c.dirty && c.items) { c.dirty = false; await writeGuest(`${STORE}/c/${c.id}.json`, JSON.stringify(c.items.slice(-500))); }
+  await writeGuest(STORE + '/convs.json', JSON.stringify({ v: 1, convs: meta }));
+  await sh('sync').catch(() => {}); await syncDisk(); S.diag.convSaved = new Date().toISOString();
+}
+function saveConvs(delay = 300) {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => { saveChain = saveChain.then(flushConvs).catch((e) => { S.diag.convSaveError = String(e && e.message || e); }); }, delay);
+}
+async function loadConvs() {
+  const r = await sh(`cat ${STORE}/convs.json 2>/dev/null`).catch(() => ({ stdout: '' }));
+  let j = null; try { j = JSON.parse(r.stdout); } catch {}
+  C.list = ((j && j.convs) || []).filter((c) => c && /^[a-z0-9]{4,40}$/.test(c.id)).map((c) => ({ ...c, items: null, dirty: false }));
+  let changed = false;
+  for (const c of C.list) if (c.state === 'running') { c.state = 'error'; c.error = 'Stopped: the app was closed or reloaded'; changed = true; }
+  const old = localStorage.getItem('pwa-codex-thread');   // the single chat of earlier builds becomes a conversation
+  if (old && /^[0-9a-f-]{8,64}$/i.test(old) && !C.list.some((c) => c.sessionId === old)) { C.list.push(newConvObj({ title: 'Earlier chat', sessionId: old })); C.list[C.list.length - 1].items = null; changed = true; }
+  C.loaded = true; S.diag.convs = C.list.length;
+  if (changed) saveConvs(0);
+  renderHome(); renderGates();
+}
+async function loadItems(c) {
+  if (c.items) return;
+  const r = await sh(`cat ${STORE}/c/${c.id}.json 2>/dev/null`).catch(() => ({ stdout: '' }));
+  let items = []; try { items = JSON.parse(r.stdout) || []; } catch {}
+  if (!c.items) c.items = items;
+}
+
+// ---- home list (MainActivity.renderSessions / sessionRow) ----
+function longPress(el, fn) {
+  let t = 0, fired = false;
+  el.addEventListener('contextmenu', (e) => { e.preventDefault(); fired = true; fn(); });
+  el.addEventListener('touchstart', () => { fired = false; t = setTimeout(() => { fired = true; fn(); }, 500); }, { passive: true });
+  ['touchend', 'touchmove', 'touchcancel'].forEach((ev) => el.addEventListener(ev, () => clearTimeout(t), { passive: true }));
+  return () => fired;
+}
+function convRow(c, past) {
+  const st = past ? 'closed' : c.state;
+  const r = document.createElement('div'); r.className = 'conv'; r.dataset.id = c.id; r.dataset.state = st;
+  r.innerHTML = '<span class="g"></span><div class="cm"><div class="ct"></div><div class="cd"></div></div>';
+  r.querySelector('.g').textContent = GLYPH[st] || '✓';
+  r.querySelector('.ct').textContent = c.title;
+  const word = past ? 'closed' : st === 'error' ? 'error' : st;
+  const tail = st === 'error' && c.error ? c.error : c.preview;
+  r.querySelector('.cd').textContent = [word, ago(c.lastAt)].filter(Boolean).join(' · ') + (tail ? ' · ' + tail : '');
+  r.querySelector('.cd').title = new Date(c.lastAt).toLocaleString();
+  if (past) {
+    const a = document.createElement('button'); a.className = 'act'; a.textContent = 'Resume';
+    a.onclick = (e) => { e.stopPropagation(); resumeConv(c); }; r.appendChild(a);
+    r.onclick = () => resumeConv(c);
+  } else {
+    const fired = longPress(r, () => convMenu(c));
+    r.onclick = () => { if (!fired()) openConv(c); };
+  }
+  return r;
+}
+function convMenu(c) {   // MainActivity.confirmClose (:1074-1084)
+  sheet(c.title, ['Open', 'Close' + (c.state === 'running' ? ' (stops it)' : '')], (w) => (w === 0 ? openConv(c) : closeConv(c)));
+}
+function renderHome() {
+  const box = $('#convList'); if (!box) return;
+  box.textContent = '';
+  const byLast = (a, b) => (b.lastAt || 0) - (a.lastAt || 0);
+  const open = C.list.filter((c) => !c.closed).sort(byLast), past = C.list.filter((c) => c.closed).sort(byLast).slice(0, 15);
+  const nRun = open.filter((c) => c.state === 'running').length;
+  $('#convCount').hidden = !nRun; $('#convCount').textContent = '● ' + nRun + ' running';
+  if (!open.length) box.appendChild(Object.assign(document.createElement('div'), { className: 'empty', textContent: C.loaded ? 'No open conversations. Tap + New.' : 'Loading…' }));
+  for (const c of open) box.appendChild(convRow(c, false));
+  if (past.length) { box.appendChild(Object.assign(document.createElement('div'), { className: 'ph', textContent: 'Past' })); for (const c of past) box.appendChild(convRow(c, true)); }
+}
+setInterval(() => { if (S.screen === 'home') renderHome(); }, 30000);
+
+// ---- chat screen (ChatActivity.makeView / bind / statusText) ----
+function itemEl(it) {
+  const d = document.createElement('div');
+  if (it.c === 'harness') {
+    d.className = 'it harness'; d.innerHTML = '<div class="hc"><div class="hh"></div><div class="hb" hidden></div></div>';
+    d.querySelector('.hh').textContent = it.h || ''; const b = d.querySelector('.hb'); b.textContent = String(it.t || '').slice(-6000);
+    d.querySelector('.hc').onclick = () => { b.hidden = !b.hidden; };
+  } else {
+    d.className = 'it ' + it.c; d.innerHTML = '<div class="bub"></div>'; d.querySelector('.bub').textContent = it.t;
+  }
+  return d;
+}
+function appendEl(it) {
+  const m = $('#msgs'), atBottom = m.scrollTop + m.clientHeight >= m.scrollHeight - 80;
+  m.appendChild(itemEl(it)); if (atBottom) m.scrollTop = m.scrollHeight;
+}
+function addItem(c, cls, text, head) {
+  const it = { c: cls, t: String(text), at: Date.now() }; if (head) it.h = head;
+  (c.items || (c.items = [])).push(it); c.dirty = true;
+  if (cls === 'user' || cls === 'codex') c.lastAt = it.at;
+  if (cls === 'codex') c.preview = oneLine(text, 90);
+  if (C.cur === c) appendEl(it);
+  saveConvs(); renderHome();
+}
+function renderChatState() {
+  const c = C.cur; if (!c) return;
+  $('#chatTitle').textContent = c.title;
+  $('#modelChip').textContent = (c.model || 'model') + ' ▾'; $('#effortChip').textContent = (c.effort || 'effort') + ' ▾';
+  $('#expand').textContent = c.expanded ? '⊖' : '⊕'; $('#msgs').classList.toggle('expanded', !!c.expanded);
+  const s = c.state === 'running' ? '● ' + (c.activity || 'thinking…') : c.state === 'error' ? '✗ ' + (c.error || 'error') : c.state === 'starting' ? '◌ Starting Codex…' : '';
+  $('#statusLine').textContent = s; $('#statusLine').dataset.state = c.state;
+  renderGates();
+}
+function setState(c, s) { c.state = s; renderHome(); if (C.cur === c) renderChatState(); renderGates(); saveConvs(); }
+async function openConv(c) {
+  C.cur = c; c.closed = false;
+  if (c.state === 'done') setState(c, 'idle');
+  show('chat'); $('#msgs').textContent = ''; renderChatState();
+  await loadItems(c);
+  if (C.cur !== c) return;
+  for (const it of c.items) $('#msgs').appendChild(itemEl(it));
+  $('#msgs').scrollTop = $('#msgs').scrollHeight;
+}
+function newChat() {
+  if (!C.loaded) return null;
+  const c = newConvObj(); C.list.push(c); saveConvs(0); openConv(c);
+  return c.id;
+}
+function stopTurn(c) {
+  const p = C.procs.get(c.id); if (!p) return false;
+  c.stopped = true; try { p.kill('TERM'); } catch {}
+  setTimeout(() => { if (C.procs.get(c.id) === p) { try { p.kill('KILL'); } catch {} } }, 3000);
+  return true;
+}
+function closeConv(c) {   // Close stops its Codex process; the chat moves to Past, ready to resume
+  c.closed = true;
+  if (!stopTurn(c) && c.state === 'running') c.state = 'idle';
+  if (C.cur === c) { C.cur = null; show('home'); }
+  saveConvs(0); renderHome();
+}
+function resumeConv(c) { c.closed = false; saveConvs(0); openConv(c); }
 async function send() {
-  const text = $('#input').value.trim(); if (!text || S.busy) return;
-  $('#input').value = ''; bubble('user', text); S.busy = true; renderGates();
-  const thinking = bubble('info', 'Thinking…');
+  const c = C.cur; if (!c) return;
+  const text = $('#input').value.trim();
+  if (!text) { if (c.state === 'running') stopTurn(c); return; }   // empty + running: Send is Stop (ChatActivity.onSend)
+  if (c.state === 'running' || !S.signedIn) return;
+  $('#input').value = ''; autoGrow();
+  await runTurn(c, text);
+}
+// One turn = one `codex exec --json` process; a chat with a session id continues it with `codex exec resume <id>`.
+async function runTurn(c, text) {
+  await loadItems(c);
+  addItem(c, 'user', text);
+  if (!c.title || c.title === 'New chat' || c.title === 'Earlier chat') c.title = oneLine(text, 50);
+  c.error = ''; c.stopped = false; c.failed = false; c.activity = 'thinking…';
+  setState(c, 'running');
   const args = ['exec', '--json', '--skip-git-repo-check', '-s', 'danger-full-access', '-c', 'approval_policy="never"'];
-  if (conv.thread) args.push('resume', conv.thread);
+  if (c.model) args.push('-m', c.model);
+  if (c.effort) args.push('-c', `model_reasoning_effort="${c.effort}"`);
+  if (c.sessionId) args.push('resume', c.sessionId);
   if (text.startsWith('-')) args.push('--');
   args.push(text);
+  let end = null, err = '';
   try {
     const p = await S.vm.spawn('codex', args, { pty: false, cwd: '/home/user/work' });
+    C.procs.set(c.id, p); c.pid = p.pid;
     p.stdin.getWriter().close().catch(() => {});
-    const errP = new Response(p.stderr).text();
+    const errP = new Response(p.stderr).text().catch(() => '');
     const rd = p.stdout.pipeThrough(new TextDecoderStream()).getReader(); let buf = '';
     for (;;) {
       const { done, value } = await rd.read(); if (done) break;
       buf += value; let i;
-      while ((i = buf.indexOf('\n')) >= 0) { const line = buf.slice(0, i); buf = buf.slice(i + 1); onEvent(line, thinking); }
+      while ((i = buf.indexOf('\n')) >= 0) { const line = buf.slice(0, i); buf = buf.slice(i + 1); onEvent(c, line); }
     }
-    const end = await p.ended; const err = await errP;
-    if (end && end.code) bubble('error', (err.trim().split('\n').slice(-3).join('\n')) || 'codex exited ' + end.code);
-  } catch (e) { bubble('error', String(e && e.message || e)); }
-  thinking.remove(); S.busy = false; renderGates();
+    end = await p.ended; err = await errP;
+  } catch (e) { c.failed = true; c.error = oneLine(String(e && e.message || e), 120); addItem(c, 'error', String(e && e.message || e)); }
+  C.procs.delete(c.id); c.pid = null; c.activity = '';
+  if (c.stopped) { c.stopped = false; addItem(c, 'info', 'Stopped.'); setState(c, 'idle'); return; }
+  const bad = end && (end.code || end.type === 'signal');
+  if (bad && !c.failed) { c.failed = true; const t = err.trim().split('\n').slice(-3).join('\n') || 'codex exited ' + (end.code ?? end.signal); c.error = oneLine(t, 120); addItem(c, 'error', t); }
+  const seen = C.cur === c && S.screen === 'chat' && document.visibilityState === 'visible';
+  setState(c, c.failed ? 'error' : seen ? 'idle' : 'done');
+  if (!seen) notify(c.failed ? 'Codex stopped with an error' : 'Codex finished', c.title);
 }
-function onEvent(line, thinking) {
+function onEvent(c, line) {
   let ev; try { ev = JSON.parse(line); } catch { return; }
-  if (ev.type === 'thread.started' && ev.thread_id) { conv.thread = ev.thread_id; localStorage.setItem('pwa-codex-thread', conv.thread); }
-  else if (ev.type === 'turn.failed') bubble('error', (ev.error && ev.error.message) || 'Turn failed');
-  else if (ev.type === 'error' && ev.message && !/Reconnecting/.test(ev.message)) bubble('error', ev.message);
+  const act = (a) => { c.activity = a; if (C.cur === c) renderChatState(); };
+  if (ev.type === 'thread.started' && ev.thread_id) { if (c.sessionId !== ev.thread_id) { c.sessionId = ev.thread_id; saveConvs(); } }
+  else if (ev.type === 'turn.failed') { c.failed = true; c.error = oneLine((ev.error && ev.error.message) || 'Turn failed', 120); addItem(c, 'error', (ev.error && ev.error.message) || 'Turn failed'); }
+  else if (ev.type === 'error' && ev.message && !/Reconnecting/.test(ev.message)) { c.failed = true; c.error = oneLine(ev.message, 120); addItem(c, 'error', ev.message); }
   else if (ev.type === 'item.completed' && ev.item) {
     const it = ev.item;
-    if (it.type === 'agent_message') bubble('codex', it.text || '');
-    else if (it.type === 'reasoning') bubble('reason', it.text || '');
-    else if (it.type === 'command_execution') bubble('cmd', '$ ' + it.command + '\n' + String(it.aggregated_output || '').slice(-1500));
-    else if (it.type === 'file_change') bubble('cmd', (it.changes || []).map((c) => c.kind + ' ' + c.path).join('\n'));
-  } else if (ev.type === 'item.started' && ev.item && ev.item.type === 'command_execution') thinking.textContent = 'Running ' + ev.item.command;
+    if (it.type === 'agent_message') addItem(c, 'codex', it.text || '');
+    else if (it.type === 'reasoning') addItem(c, 'harness', it.text || '', '💭 reasoning');
+    else if (it.type === 'command_execution') addItem(c, 'harness', String(it.aggregated_output || '').slice(-6000), '$ ' + it.command + (it.exit_code != null ? '   [exit ' + it.exit_code + ']' : ''));
+    else if (it.type === 'file_change') addItem(c, 'harness', (it.changes || []).map((x) => x.kind + ' ' + x.path).join('\n'), '✎ file changes' + (it.status ? '  (' + it.status + ')' : ''));
+    else if (it.type === 'web_search') addItem(c, 'harness', '', '🔎 ' + (it.query || ''));
+    else if (it.type === 'todo_list') addItem(c, 'harness', (it.items || []).map((x) => (x.completed ? '✓ ' : '· ') + x.text).join('\n'), '☰ plan');
+    act('thinking…');
+  } else if (ev.type === 'item.started' && ev.item) {
+    if (ev.item.type === 'command_execution') act('running `' + oneLine(ev.item.command, 40) + '`…');
+    else if (ev.item.type === 'file_change') act('editing files…');
+    else if (ev.item.type === 'web_search') act('searching the web…');
+  } else if (ev.type === 'turn.completed' && ev.usage) { c.tokens = (c.tokens || 0) + (ev.usage.input_tokens || 0) + (ev.usage.output_tokens || 0); }
 }
+// model / effort chips (ChatActivity.pickModel / pickEffort; the list comes from app-server model/list)
+async function loadModels() {
+  if (C.models.length) return C.models;
+  const r = await appServer([['m', 'model/list', {}]]).catch(() => null);
+  const a = r && r.m && r.m.result && r.m.result.data;
+  C.models = (a || []).filter((m) => !m.hidden);
+  return C.models;
+}
+async function pickModel() {
+  const c = C.cur; if (!c) return;
+  $('#modelChip').textContent = 'Loading models…';
+  const ms = await loadModels(); renderChatState();
+  if (!ms.length) { addItem(c, 'info', "Couldn't load the model list."); return; }
+  sheet('Model for next turn', ms.map((m) => (m.displayName || m.model) + (m.isDefault ? '  (default)' : '')), (i) => {
+    const m = ms[i]; c.model = m.model || m.id;
+    const ok = (m.supportedReasoningEfforts || []).map((o) => o.reasoningEffort);
+    if (c.effort && ok.length && !ok.includes(c.effort)) c.effort = null;
+    saveConvs(); renderChatState();
+  }, ms.findIndex((m) => (m.model || m.id) === c.model));
+}
+async function pickEffort() {
+  const c = C.cur; if (!c) return;
+  const ms = await loadModels();
+  const m = ms.find((x) => (x.model || x.id) === c.model) || ms.find((x) => x.isDefault);
+  let ef = ((m && m.supportedReasoningEfforts) || []).map((o) => o.reasoningEffort).filter(Boolean);
+  if (!ef.length) ef = ['low', 'medium', 'high'];
+  sheet('Reasoning effort (next turn)', ef, (i) => { c.effort = ef[i]; saveConvs(); renderChatState(); }, ef.indexOf(c.effort));
+}
+function autoGrow() { const t = $('#input'); t.style.height = 'auto'; t.style.height = Math.min(t.scrollHeight, 140) + 'px'; }
+window.pwaCodex.convs = () => C.list.map((c) => ({ id: c.id, title: c.title, state: c.state, closed: !!c.closed, sessionId: c.sessionId,
+  lastAt: c.lastAt, error: c.error, running: C.procs.has(c.id), pid: c.pid || null, items: c.items ? c.items.length : null }));
+window.pwaCodex.newChat = () => newChat();
+window.pwaCodex.open = (id) => { const c = C.list.find((x) => x.id === id); return c ? openConv(c) : null; };
+window.pwaCodex.close = (id) => { const c = C.list.find((x) => x.id === id); if (c) closeConv(c); return !!c; };
+window.pwaCodex.home = () => show('home');
+window.pwaCodex.show = (n) => show(n);
+window.pwaCodex.flushConvs = () => { clearTimeout(saveTimer); return (saveChain = saveChain.then(flushConvs)); };
 
 // ---------- wiring ----------
 // "Sign in with ChatGPT" shows the explainer; "Continue to ChatGPT" (a tap, so window.open is allowed)
@@ -513,13 +822,24 @@ $('#finish').onclick = () => pasteFromClipboard().catch((e) => loginUi('back', S
 $('#manualToggle').onclick = () => { S.showManual = true; loginUi(S.loginPhase); };
 $('#pasteGo').onclick = () => forwardCallback($('#paste').value).catch((e) => ($('#loginMsg').textContent = String(e.message || e)));
 $('#paste').addEventListener('input', () => { if (parseCallback($('#paste').value)) forwardCallback($('#paste').value); });
-$('#signout').onclick = async () => { await S.vm.exec('codex', ['logout']).catch(() => {}); await forgetAuth(); await syncDisk(); await refreshLogin(); loginUi('idle', ''); };
+async function signOut() { await S.vm.exec('codex', ['logout']).catch(() => {}); await forgetAuth(); await syncDisk(); await refreshLogin(); loginUi('idle', ''); show('welcome'); }
 $('#limitsRefresh').onclick = () => refreshLimits();
 window.pwaCodex.appServer = appServer; window.pwaCodex.diag = () => JSON.parse(JSON.stringify(S.diag)); window.pwaCodex.refreshLimits = refreshLimits;
+window.pwaCodex.refreshLogin = () => refreshLogin();
+window.pwaCodex.addItem = (id, cls, text, head) => { const c = C.list.find((x) => x.id === id); if (c) addItem(c, cls, text, head); };
 $('#send').onclick = send;
-$('#input').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } });
-$('#newChat').onclick = () => { conv.thread = null; localStorage.removeItem('pwa-codex-thread'); $('#msgs').textContent = ''; };
-$('#termToggle').onclick = () => { $('#term').hidden = !$('#term').hidden; };
+$('#input').addEventListener('input', () => { autoGrow(); renderGates(); });
+$('#input').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !('ontouchstart' in window)) { e.preventDefault(); send(); } });
+$('#newChat').onclick = () => newChat();
+$('#acctCard').onclick = () => show('home');
+$('#homeBack').onclick = () => show('welcome');
+$('#chatBack').onclick = () => { C.cur = null; show('home'); };
+$('#modelChip').onclick = () => pickModel();
+$('#effortChip').onclick = () => pickEffort();
+$('#expand').onclick = () => { const c = C.cur; if (!c) return; c.expanded = !c.expanded; saveConvs(); renderChatState(); };
+$('#gear').onclick = () => sheet('Settings', ['Run diagnostics', 'Sign out'], (i) => (i === 0 ? toggleDiag() : signOut()));
+function toggleDiag() { $('#term').hidden = !$('#term').hidden; if (!$('#term').hidden) $('#term').scrollIntoView({ block: 'start' }); }
+$('#diagLink').onclick = toggleDiag;
 $('#termRun').onclick = async () => { const c = $('#termIn').value; if (!c) return; log('\n$ ' + c + '\n'); const r = await sh(c).catch((e) => ({ stdout: '', stderr: String(e) })); log(r.stdout + r.stderr); };
-diag();
-boot().catch((e) => { S.errors.push(String(e && e.stack || e)); S.stage = 'error'; log('\n[error] ' + (e && e.message) + '\n'); });
+diag(); renderSetup(); show('welcome');
+boot().catch((e) => { S.errors.push(String(e && e.stack || e)); S.stage = 'error'; renderSetup(); log('\n[error] ' + (e && e.message) + '\n'); });

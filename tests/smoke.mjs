@@ -15,7 +15,8 @@ const fails = [];
 const check = (name, ok, info) => { console.log(`${ok ? 'PASS' : 'FAIL'} ${name}${info ? ' ' + info : ''}`); if (!ok) fails.push(name); };
 
 const browser = await { chromium, webkit }[bname].launch();
-const ctx = await browser.newContext();
+// iPhone 15 size (393x852 CSS px, DPR 3) so the UI screenshots match the phone.
+const ctx = await browser.newContext({ viewport: { width: 393, height: 852 }, deviceScaleFactor: 3 });
 const page = await ctx.newPage();
 page.on('console', (m) => { const t = m.text(); if (/error|fail|\[host\]|boot/i.test(t)) console.log('console:', t.slice(0, 300)); });
 page.on('pageerror', (e) => console.log('pageerror:', String(e).slice(0, 300)));
@@ -38,6 +39,8 @@ try {
   // ---- first load ----
   await reset();
   await page.goto(URL0, { timeout: 120000 });
+  await page.waitForTimeout(2500);
+  await page.screenshot({ path: `ui-${bname}-1-setup.png` });
   const r1 = await waitStage('first', 25 * 60000);
   const b1 = await bytes();
   out.first = { ...r1, bytes: b1 };
@@ -105,6 +108,28 @@ try {
     const as = await page.evaluate(() => window.pwaCodex.appServer([['acct', 'account/read', {}], ['rl', 'account/rateLimits/read', { excludeResetCreditDetails: true }]], 120000).then((r) => JSON.stringify(r).slice(0, 600)).catch((e) => 'ERR ' + e));
     console.log('app-server:', as);
     check('codex app-server answers JSON-RPC', /"(result|error)"/.test(as), as.slice(0, 160));
+
+    // ---- UI screens (APK 1:1 redesign): welcome/sign-in, home, chat. Demo bubbles are injected, no real chat. ----
+    await page.evaluate(() => window.pwaCodex.refreshLogin());
+    await page.screenshot({ path: `ui-${bname}-2-welcome.png` });
+    await page.evaluate(() => window.pwaCodex.home());
+    await page.waitForTimeout(500);
+    const homeOk = await page.isVisible('#convCard') && await page.isVisible('#limits') && !(await page.isVisible('#welcome'));
+    await page.screenshot({ path: `ui-${bname}-3-home.png` });
+    const demo = await page.evaluate(() => { const id = window.pwaCodex.newChat();
+      window.pwaCodex.addItem(id, 'user', 'UI screenshot: what does this project do?');
+      window.pwaCodex.addItem(id, 'harness', 'README.md\napp.js', '$ ls');
+      window.pwaCodex.addItem(id, 'codex', 'This is a demo bubble injected by the CI smoke test (no real chat).');
+      return id; });
+    await page.waitForTimeout(500);
+    const chatOk = await page.isVisible('#chat') && await page.isVisible('#input') && (await page.textContent('#chatTitle')).length > 0;
+    await page.screenshot({ path: `ui-${bname}-4-chat.png` });
+    await page.click('#chatBack'); await page.waitForTimeout(300);
+    const listed = await page.evaluate((id) => !!document.querySelector(`#convList .conv[data-id="${id}"]`), demo);
+    await page.screenshot({ path: `ui-${bname}-5-home-list.png` });
+    await page.evaluate(() => window.pwaCodex.close(window.pwaCodex.convs()[0].id));
+    check('UI: home, chat and conversation list render (APK layout)', homeOk && chatOk && listed, JSON.stringify({ homeOk, chatOk, listed }));
+    await page.evaluate(() => window.pwaCodex.show('welcome'));
 
     // ---- repeat load: shell from the SW cache, codex from the persistent disk ----
     // CODEX_HOME persistence marker (stands in for auth.json / sessions; no real credentials)

@@ -59,8 +59,9 @@ jobs:
           set -euo pipefail
           S=_site; B=${GITHUB_SHA::7}
           mkdir -p $S/unkernel $S/vendor
-          cp index.html app.js sw.js manifest.webmanifest icon.svg LICENSE .nojekyll $S/
+          cp index.html app.js sw.js manifest.webmanifest icon.svg logo.svg LICENSE .nojekyll $S/
           for n in 180 192 512; do rsvg-convert -w $n -h $n icon.svg -o $S/icon-$n.png; done
+          rsvg-convert -w 512 -h 512 icon-maskable.svg -o $S/icon-maskable-512.png
           cp -r dl/unkernel/package/dist/. $S/unkernel/
           rm -f $S/unkernel/*.d.mts $S/unkernel/_chunks/*.d.mts $S/unkernel/cli.mjs $S/unkernel/node.mjs
           cp dl/unkernel/package/LICENSE $S/unkernel/LICENSE.txt; cp dl/unkernel/package/THIRD-PARTY.md $S/unkernel/THIRD-PARTY.md
@@ -116,6 +117,11 @@ jobs:
         working-directory: tests
         run: |
           { echo "## ${{ matrix.browser }}"; echo '```'; grep -hE '^(RESULT|FIRST|REPEAT|PASS|FAIL|INFO)' smoke.log smoke-opfs.log || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: screens-${{ matrix.browser }}
+          path: tests/ui-*.png
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:

@@ -1,5 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <rect width="512" height="512" rx="112" fill="#0b0f14"/>
-  <circle cx="256" cy="256" r="150" fill="none" stroke="#10a37f" stroke-width="34"/>
-  <circle cx="256" cy="256" r="62" fill="#10a37f"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="18 18 72 72">
+  <!-- The APK launcher icon as Android shows it: the adaptive icon's visible 72dp of the 108dp layers
+       (res/mipmap-anydpi-v26/ic_launcher.xml): background #0E0E10 (res/values/ic_launcher_colors.xml) + the foreground rings. -->
+  <rect x="0" y="0" width="108" height="108" fill="#0E0E10"/>
+  <path d="M54,28 a26,26 0 1,1 0,52 a26,26 0 1,1 0,-52" fill="none" stroke="#FFFFFF" stroke-width="5"/>
+  <path d="M54,41 a13,13 0 1,1 0,26 a13,13 0 1,1 0,-26" fill="none" stroke="#FFFFFF" stroke-width="5"/>
 </svg>
