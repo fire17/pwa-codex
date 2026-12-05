@@ -2,7 +2,7 @@
 // __BUILD__ is replaced by the commit SHA in CI, so every deploy gets a fresh cache.
 const CACHE = 'pwacodex-__BUILD__';
 const SHELL = ['./', 'index.html', 'app.js?v=__BUILD__', 'build.json?v=__BUILD__', 'manifest.webmanifest', 'icon.svg', 'icon-180.png',
-  'icon-192.png', 'icon-512.png', 'vendor/fzstd.mjs', 'unkernel/web.mjs', 'unkernel/_chunks/core.mjs'];
+  'icon-192.png', 'icon-512.png', 'vendor/fzstd.mjs', 'unkernel/web.mjs', 'unkernel/_chunks/core.mjs', 'unkernel/unkernel.wasm', 'alpine.erofs'];
 // codex.zst is never cached: it is installed once into the persistent Linux disk.
 const NO_CACHE = /\/codex\.zst$/;
 

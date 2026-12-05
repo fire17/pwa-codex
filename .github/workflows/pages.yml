@@ -100,10 +100,12 @@ jobs:
       - name: Smoke (boot, codex --version, exec 401 via local Wisp relay, reload from cache)
         working-directory: tests
         run: |
+          set -o pipefail
           nohup node serve.mjs ../_site > serve.log 2>&1 &
           nohup npx wisp-js-server -H 127.0.0.1 -P 5001 -L WARN > wisp.log 2>&1 &
           sleep 3
           node smoke.mjs ${{ matrix.browser }} 2>&1 | tee smoke.log
+          if [ "${{ matrix.browser }}" = webkit ]; then node smoke.mjs webkit idb 2>&1 | tee smoke-idb.log || echo 'webkit idb variant failed (diagnostic only)'; fi
       - name: Summary
         if: always()
         working-directory: tests
@@ -115,6 +117,7 @@ jobs:
           name: smoke-${{ matrix.browser }}
           path: |
             tests/smoke.log
+            tests/smoke-idb.log
             tests/smoke-*.json
             tests/*.png
             tests/serve.log

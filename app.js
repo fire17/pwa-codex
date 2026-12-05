@@ -92,7 +92,7 @@ async function boot() {
   S.diag.relay = relay.source; diag();
   step('net', relay.url ? 'ok' : 'fail', relay.url ? (relay.source === 'baton' ? 'relay (baton)' : 'relay (' + relay.source + ')') : 'no relay online');
   const auto = U.autoMemoryMiB();
-  const ask = Number(qs.get('mem')) || Math.max(auto.mib, 2048);
+  const ask = Math.max(384, Number(qs.get('mem')) || Math.max(auto.mib, 1024, 2048));   // largest the device allows; ladder steps down
   const ladder = MEM_LADDER.filter((m) => m < ask && m >= 384);
   const net = relay.url ? { kind: 'net', backend: { kind: 'wisp', servers: relay.url } } : undefined;
   // Persistent data disk (kwdata): OPFS in a worker, else IndexedDB, else memory only. One tab owns it.
@@ -170,9 +170,73 @@ async function codexReady() {
 // ---------- sign in with ChatGPT ----------
 async function refreshLogin() {
   const r = await S.vm.exec('codex', ['login', 'status']).catch((e) => ({ exitCode: 1, stdout: String(e) }));
+  const was = S.signedIn;
   S.signedIn = r.exitCode === 0;
   step('account', S.signedIn ? 'ok' : 'idle', S.signedIn ? (r.stdout + r.stderr).trim().split('\n').pop() : 'not signed in');
-  $('#signinCard').hidden = S.signedIn; $('#signout').hidden = !S.signedIn;
+  $('#signinCard').hidden = S.signedIn; $('#signout').hidden = !S.signedIn; $('#limits').hidden = !S.signedIn;
+  if (S.signedIn) refreshLimits();
+  if (S.signedIn && was === false) notify('Signed in to Codex', 'You can go back to PWA Codex now.');
+}
+
+// ---------- codex app-server (JSON-RPC, one object per line, over stdio) ----------
+async function appServer(calls, timeoutMs = 60000) {
+  const p = await S.vm.spawn('codex', ['app-server'], { pty: false });
+  const w = p.stdin.getWriter(); p.stderr.cancel().catch(() => {});
+  const rd = p.stdout.pipeThrough(new TextDecoderStream()).getReader();
+  const pending = new Map(); let buf = '', id = 0;
+  const pump = (async () => { for (;;) { const { done, value } = await rd.read(); if (done) break; buf += value; let i;
+    while ((i = buf.indexOf('\n')) >= 0) { const line = buf.slice(0, i); buf = buf.slice(i + 1); let m; try { m = JSON.parse(line); } catch { continue; }
+      if (m.id != null && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); } } } })();
+  const req = (method, params) => new Promise((res) => { const i = ++id; pending.set(i, res); w.write(JSON.stringify({ jsonrpc: '2.0', id: i, method, params }) + '\n'); });
+  const timer = setTimeout(() => { try { p.kill('KILL'); } catch {} }, timeoutMs);
+  try {
+    await req('initialize', { clientInfo: { name: 'pwa-codex', title: 'PWA Codex', version: BUILD } });
+    await w.write(JSON.stringify({ jsonrpc: '2.0', method: 'initialized' }) + '\n');
+    const out = {};
+    for (const [k, method, params] of calls) out[k] = await req(method, params);
+    return out;
+  } finally { clearTimeout(timer); try { await w.close(); } catch {} try { p.kill('TERM'); } catch {} pump.catch(() => {}); }
+}
+
+// ---------- home: usage limits (5-hour + weekly) ----------
+function fmtWindow(w) {
+  if (!w) return null;
+  const mins = w.windowDurationMins ?? w.windowMins;
+  const name = mins === 300 ? '5-hour' : mins === 10080 ? 'Weekly' : mins ? mins + ' min' : 'Limit';
+  let reset = '';
+  if (w.resetsAt) { const m = Math.max(0, Math.round((w.resetsAt * 1000 - Date.now()) / 60000)); reset = m >= 1440 ? `resets in ${Math.floor(m / 1440)} d ${Math.floor((m % 1440) / 60)} h` : `resets in ${Math.floor(m / 60)} h ${m % 60} m`; }
+  return { name, used: Math.round(w.usedPercent || 0), reset };
+}
+async function refreshLimits() {
+  $('#limitsBody').textContent = 'Loading limits…';
+  try {
+    const r = await appServer([['acct', 'account/read', {}], ['rl', 'account/rateLimits/read', { excludeResetCreditDetails: true }]]);
+    const snap = r.rl && r.rl.result && r.rl.result.rateLimits;
+    const acct = r.acct && r.acct.result && r.acct.result.account;
+    S.limits = { snap, acct, at: Date.now() };
+    const rows = [fmtWindow(snap && snap.primary), fmtWindow(snap && snap.secondary)].filter(Boolean);
+    const box = $('#limitsBody'); box.textContent = '';
+    if (acct && (acct.email || acct.planType)) { const a = document.createElement('div'); a.className = 'acct'; a.textContent = [acct.email, acct.planType].filter(Boolean).join(' · '); box.appendChild(a); }
+    if (!rows.length) { box.appendChild(Object.assign(document.createElement('div'), { textContent: (r.rl && r.rl.error && r.rl.error.message) || 'No limits reported yet.' })); return; }
+    for (const w of rows) {
+      const d = document.createElement('div'); d.className = 'lim';
+      d.innerHTML = '<div class="lt"><span></span><span class="ld"></span></div><div class="bar"><i></i></div>';
+      d.querySelector('span').textContent = `${w.name}: ${w.used}% used`; d.querySelector('.ld').textContent = w.reset;
+      d.querySelector('i').style.width = Math.min(100, w.used) + '%'; box.appendChild(d);
+    }
+  } catch (e) { $('#limitsBody').textContent = 'Limits unavailable: ' + (e && e.message || e); }
+}
+
+// ---------- notifications (asked before sign-in, used when it completes) ----------
+async function askNotify() {
+  try { if ('Notification' in window && Notification.permission === 'default') await Notification.requestPermission(); } catch {}
+}
+function notify(title, body) {
+  try {
+    if (!('Notification' in window) || Notification.permission !== 'granted' || document.visibilityState === 'visible') return;
+    navigator.serviceWorker && navigator.serviceWorker.ready.then((r) => r.showNotification(title, { body, icon: 'icon-192.png', tag: 'pwa-codex' }))
+      .catch(() => new Notification(title, { body }));
+  } catch {}
 }
 async function signIn(deviceAuth) {
   if (S.login) { try { S.login.kill('KILL'); } catch {} }
@@ -194,7 +258,13 @@ async function signIn(deviceAuth) {
       else if (S.authUrl) $('#loginOut').textContent = 'Finish signing in on the page that opened. It ends on an address starting with http://127.0.0.1:1455 that will not load: copy that whole address and paste it below.';
     }
   })();
-  pty.ended.then(async (e) => { S.login = null; S.authUrl = null; $('#authLink').hidden = true; await refreshLogin(); if (S.signedIn) $('#loginMsg').textContent = 'Signed in.'; else if (e && e.code) $('#loginMsg').textContent = 'Sign-in ended (code ' + e.code + ').'; });
+  S.authWin = win;
+  pty.ended.then(async (e) => {
+    S.login = null; S.authUrl = null; $('#authLink').hidden = true; $('#pasteBox').hidden = true;
+    await refreshLogin();
+    if (S.signedIn) { $('#loginMsg').textContent = 'Signed in.'; try { S.authWin && S.authWin.close(); } catch {} S.authWin = null; }
+    else if (e && e.code) $('#loginMsg').textContent = 'Sign-in ended (code ' + e.code + ').';
+  });
 }
 // The browser lands on http://127.0.0.1:1455/auth/callback?code=…&state=…, which is the guest's codex
 // login server; the page forwards it there through the SDK's vm.fetch (guest loopback over vsock).
@@ -253,10 +323,20 @@ function onEvent(line, thinking) {
 }
 
 // ---------- wiring ----------
-$('#signin').onclick = () => signIn(false).catch((e) => ($('#loginMsg').textContent = String(e.message || e)));
+// Two taps on iOS: window.open must run synchronously inside a tap, and the notification prompt is async.
+$('#signin').onclick = () => {
+  if ('Notification' in window && Notification.permission === 'default' && !S.askedNotify) {
+    S.askedNotify = true;
+    askNotify().finally(() => { $('#signin').textContent = 'Continue to ChatGPT'; $('#loginMsg').textContent = 'Now tap "Continue to ChatGPT".'; });
+    return;
+  }
+  signIn(false).catch((e) => ($('#loginMsg').textContent = String(e.message || e)));
+};
 $('#deviceAuth').onclick = () => signIn(true).catch((e) => ($('#loginMsg').textContent = String(e.message || e)));
 $('#pasteGo').onclick = () => forwardCallback($('#paste').value).catch((e) => ($('#loginMsg').textContent = String(e.message || e)));
-$('#signout').onclick = async () => { await S.vm.exec('codex', ['logout']).catch(() => {}); await refreshLogin(); };
+$('#signout').onclick = async () => { await S.vm.exec('codex', ['logout']).catch(() => {}); await refreshLogin(); $('#signin').textContent = 'Sign in with ChatGPT'; };
+$('#limitsRefresh').onclick = () => refreshLimits();
+window.pwaCodex.appServer = appServer; window.pwaCodex.refreshLimits = refreshLimits;
 $('#send').onclick = send;
 $('#input').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } });
 $('#newChat').onclick = () => { conv.thread = null; localStorage.removeItem('pwa-codex-thread'); $('#msgs').textContent = ''; };

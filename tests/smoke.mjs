@@ -5,8 +5,9 @@ import { chromium, webkit } from 'playwright';
 import fs from 'node:fs';
 
 const bname = process.argv[2];
+const variant = process.argv[3] || '';
 const RELAY = 'ws://127.0.0.1:5001/';
-const URL0 = `http://127.0.0.1:8080/?relay=${encodeURIComponent(RELAY)}`;
+const URL0 = `http://127.0.0.1:8080/?relay=${encodeURIComponent(RELAY)}${variant ? '&disk=' + variant : ''}`;
 const bytes = async () => (await (await fetch('http://127.0.0.1:8080/__bytes')).json());
 const reset = () => fetch('http://127.0.0.1:8080/__reset');
 const out = { browser: bname };
@@ -70,8 +71,18 @@ try {
     check('login redirect is 127.0.0.1:1455', lg.redirect === 'http://127.0.0.1:1455/auth/callback', lg.redirect);
     check('page reaches guest :1455 (State mismatch expected)', lg.fwd && lg.fwd.status === 400 && /State mismatch/.test(lg.fwd.body), JSON.stringify(lg.fwd));
 
+    // ---- app-server JSON-RPC (limits path; logged out, so an error answer is expected) ----
+    const as = await page.evaluate(() => window.pwaCodex.appServer([['acct', 'account/read', {}], ['rl', 'account/rateLimits/read', { excludeResetCreditDetails: true }]], 120000).then((r) => JSON.stringify(r).slice(0, 600)).catch((e) => 'ERR ' + e));
+    console.log('app-server:', as);
+    check('codex app-server answers JSON-RPC', /"(result|error)"/.test(as), as.slice(0, 160));
+
     // ---- repeat load: shell from the SW cache, codex from the persistent disk ----
-    await page.evaluate(() => window.pwaCodex.vm.sync({ timeout: 60000 }).catch(() => {}));
+    const pre = await page.evaluate(async () => {
+      const synced = await window.pwaCodex.vm.sync({ timeout: 60000 }).catch((e) => 'err ' + e);
+      const r = await window.pwaCodex.sh('ls -la /usr/local/bin/codex /usr/local/lib/codex.sha256 2>&1; mount | grep -E " / |/data" ; df -h / /data 2>/dev/null | tail -3', { user: 'root' });
+      return { synced, ls: r.stdout };
+    });
+    console.log('before reload:', JSON.stringify(pre));
     await reset();
     await page.reload({ timeout: 120000 });
     const r2 = await waitStage('repeat', 10 * 60000);
@@ -79,13 +90,15 @@ try {
     out.repeat = { ...r2, bytes: b2 };
     console.log(`REPEAT stage=${r2.stage} ms=${r2.ms} bytes=${b2.total} files=${JSON.stringify(b2.files)} diag=${JSON.stringify(r2.diag)} source=${r2.src}`);
     check('repeat load reaches ready', r2.stage === 'ready', r2.stage);
+    const post = await page.evaluate(() => window.pwaCodex.sh('ls -la /usr/local/lib/ 2>&1; mount | grep -E " / |/data"', { user: 'root' }).then((r) => r.stdout).catch((e) => String(e)));
+    console.log('after reload:', JSON.stringify(post));
     check('repeat load does not download codex', !(b2.files || {})['codex.zst'], `codex source=${r2.src} disk=${r2.diag && r2.diag.disk}`);
     await page.screenshot({ path: `repeat-${bname}.png` });
   }
 } catch (e) {
   fails.push('exception'); console.log('FAIL exception', String(e && e.stack || e).slice(0, 800));
 }
-fs.writeFileSync(`smoke-${bname}.json`, JSON.stringify(out, null, 1));
+fs.writeFileSync(`smoke-${bname}${variant ? '-' + variant : ''}.json`, JSON.stringify(out, null, 1));
 console.log(`RESULT ${bname} ${fails.length ? 'FAIL ' + fails.join(', ') : 'PASS'}`);
 await browser.close();
 process.exit(fails.length ? 1 : 0);
