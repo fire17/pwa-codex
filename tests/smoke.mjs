@@ -564,6 +564,7 @@ try {
     console.log(`INFO data disk backend: ${r2.diag && r2.diag.disk}`);
     check('codex runs after reload', /codex-cli 0\.174\.0/.test(v2.stdout), v2.stdout.trim());
     const DR = await page.evaluate(() => window.pwaCodex.accounts());
+    for (let i = 0; i < 30 && !(await page.evaluate(() => !!window.pwaState.picsLoaded)); i++) await page.waitForTimeout(500);
     const picAfter = await page.evaluate(() => { const c = document.querySelector('#accts .acard[data-n="1"] .avatar'); return document.querySelector('#homePic').dataset.photo === '1' || (!!c && c.dataset.photo === '1'); });
     check('Group E: the profile picture survives reload (read from the account home)', picAfter, String(picAfter));
     check('Group D: after reload the app is back as codex1 and still knows account codex2', DR.cur === 1 && DR.list.some((x) => x.n === 2), JSON.stringify({ cur: DR.cur, list: DR.list.map((x) => x.n) }));

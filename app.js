@@ -491,7 +491,11 @@ async function loadPic(n) {
   if (r && r.exitCode === 0 && r.stdout.length > 100) PICS.set(n, URL.createObjectURL(new Blob([r.stdout], { type: 'image/jpeg' }))); else PICS.delete(n);
   return PICS.get(n) || null;
 }
-async function loadPics() { for (const x of A.list) await loadPic(x.n); renderAccounts(); renderAccount(); }
+async function loadPics() {   // every account's picture (signed out ones too: the card shows it), the current one included
+  const ns = new Set([...acctRows().map((x) => x.n), ...A.list.map((x) => x.n), ...(A.ready ? [A.cur] : [])]);
+  for (const n of ns) await loadPic(n).catch(() => {});
+  S.picsLoaded = true; renderAccounts(); renderAccount();
+}
 // downscale to 256 px (center crop) as JPEG, then write as the account user into its own home
 async function decodeImage(file) {   // createImageBitmap, else <img> (HEIC/odd files on iOS); a clear error if neither can read it
   try { return await createImageBitmap(file); } catch {}
