@@ -49,11 +49,12 @@ jobs:
           set -euo pipefail
           R=$GITHUB_REPOSITORY
           # newest artifact of that name (not expired); main's is only ever uploaded after a green gate
-          newest() { gh api "repos/$R/actions/artifacts?name=$1&per_page=20" -q '[.artifacts[]|select(.expired|not)]|sort_by(.created_at)|last|"\(.id) \(.workflow_run.id) \(.workflow_run.head_sha[:7]) \(.created_at)"'; }
+          newest() { gh api "repos/$R/actions/artifacts?name=$1&per_page=20" -q '[.artifacts[]|select(.expired|not)]|sort_by(.created_at)|last|"\(.id) \(.workflow_run.id) \(.workflow_run.head_sha[:7]) \(.created_at) \(.workflow_run.head_sha)"'; }
           get() {   # $1 name, $2 dest
             local a; a=$(newest "$1"); case "$a" in ""|null|"null "*) echo "no $1 artifact yet"; return 1;; esac
             set -- "$1" "$2" $a
             echo "$1: artifact $3 from run $4 (${5}) at $6"; echo "| $1 | run $4 | ${5} | $6 |" >> "$GITHUB_STEP_SUMMARY"
+            echo "SHA_${1#site-}=$7" >> "$GITHUB_ENV"
             gh api "repos/$R/actions/artifacts/$3/zip" > "$1.zip"; mkdir -p x-$1 && unzip -q "$1.zip" -d x-$1
             mkdir -p "$2" && tar -xf x-$1/artifact.tar -C "$2"
           }
@@ -73,15 +74,17 @@ jobs:
         with: { path: _site, name: 'github-pages-${{ github.run_id }}-${{ github.run_attempt }}', retention-days: 1 }
       # Not actions/deploy-pages: it always sends GITHUB_SHA as the build version, and a dev publish runs at main's head
       # sha, so Pages saw the same version as the live deployment and kept the old content (run 47626682990 reported
-      # success, /dev/ stayed b886b1c). Same API call with a unique version per publish.
+      # success, /dev/ stayed b886b1c). Same API call, versioned by the published half's own commit.
       - name: Deploy (unique build version)
         id: deploy
-        env: { GH_TOKEN: '${{ github.token }}', ART: '${{ steps.upload.outputs.artifact_id }}' }
+        env: { GH_TOKEN: '${{ github.token }}', ART: '${{ steps.upload.outputs.artifact_id }}', CH: '${{ inputs.channel || ''dev'' }}' }
         run: |
           set -euo pipefail
-          R=$GITHUB_REPOSITORY; V="$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          # pages_build_version must be a commit of this repo (anything else: 404). Use the commit of the half this publish
+          # is for: a dev publish runs at main's sha, which is already the live version, and Pages then keeps the old tree.
+          R=$GITHUB_REPOSITORY; V=$( [ "$CH" = dev ] && [ -n "${SHA_dev:-}" ] && echo "$SHA_dev" || echo "${SHA_main:-$GITHUB_SHA}" )
           oidc=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL" | jq -r .value)
-          d=$(jq -n --arg a "$ART" --arg v "$V" --arg o "$oidc" '{artifact_id: ($a|tonumber), pages_build_version: $v, oidc_token: $o}' | gh api -X POST "repos/$R/pages/deployments" --input -)
+          d=$(jq -n --arg a "$ART" --arg v "$V" --arg o "$oidc" '{artifact_id: ($a|tonumber), pages_build_version: $v, oidc_token: $o}' | gh api -X POST "repos/$R/pages/deployments" --input - 2>&1) || { echo "::error::create deployment (version $V, artifact $ART): $d"; exit 1; }
           id=$(echo "$d" | jq -r '.id // (.status_url|split("/")|last)'); url=$(echo "$d" | jq -r .page_url)
           echo "deployment $id version $V artifact $ART -> $url"; echo "page_url=$url" >> "$GITHUB_OUTPUT"
           for i in $(seq 1 120); do
