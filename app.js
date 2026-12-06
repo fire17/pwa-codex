@@ -215,6 +215,7 @@ async function boot() {
   try { await setupAccounts(); loadPics().catch(() => {}); } catch (e) { S.diag.accountsError = String(e && e.message || e); A.ready = false; }
   await loadConvs();
   await runCodexStep();
+  if (S.steps.codex && S.steps.codex.state === 'ok') await runHostStep();   // code mode (e.g. gpt-6.2-sol) runs every command through it
   await restoreAuth();
   await refreshLogin();
   S.stage = 'ready'; renderSetup(); diag();
@@ -374,6 +375,51 @@ async function ensureCodex() {
   await syncDisk();
   S.diag.codexInstallMs = Math.round(performance.now() - t0); S.diag.codexFrom = S.codexSource;
   return codexReady();
+}
+// ---------- codex-code-mode-host: codex runs it from the directory of its own executable (install-context
+// code_mode_host_program -> <dir of codex>/codex-code-mode-host), so it lives at /usr/local/bin/codex-code-mode-host,
+// 0755 root, usable by every codexN user. Same rules as codex: size + sampled-block hash + marker on every boot,
+// streamed from this origin (then the SW blob cache) and sha256-checked before the marker is written.
+const HOST = '/usr/local/bin/codex-code-mode-host', HOST_MARK = '/usr/local/lib/codex-code-mode-host.sha256';
+async function hostCheck() {
+  if (!B.hostRawSha256) return { ok: false, why: 'NOBUILD' };
+  const off = (B.hostSampleOffsets || []).join(' ');
+  const r = await shT(`f=${HOST}; [ -x $f ] || { echo MISSING; exit 3; }; [ "$(stat -c %s $f)" = "${Number(B.hostRawBytes) || 0}" ] || { echo SIZE; exit 4; }; ` +
+    (off ? `[ "$(for o in ${off}; do dd if=$f bs=65536 skip=$o count=1 2>/dev/null; done | sha256sum | cut -d' ' -f1)" = "${B.hostSampleSha256}" ] || { echo DATA; exit 5; }; ` : '') +
+    `grep -qx "${B.hostRawSha256}" ${HOST_MARK} 2>/dev/null || { echo MARKER; exit 6; }; [ "$(stat -c %a $f)" = 755 ] || chmod 755 $f; echo OK`, 20000, { user: 'root' });
+  return r.exitCode === 0 && /OK/.test(r.stdout) ? { ok: true } : { ok: false, why: (r.stdout.trim().split('\n').pop() || (r.timedOut ? 'TIMEOUT' : 'BROKEN')) };
+}
+async function ensureHost() {
+  const c = await hostCheck();
+  S.diag.hostCheck = c.ok ? 'ok' : c.why;
+  if (c.ok || c.why === 'NOBUILD') return c.ok;
+  const want = B.hostRawSha256, t0 = performance.now();
+  await sh(`rm -f ${HOST_MARK} ${HOST}.part`, { user: 'root' }).catch(() => {});
+  const sub = await S.vm.spawn('sh', ['-c', `mkdir -p /usr/local/lib && cat > ${HOST}.part`], { pty: false, user: 'root' });
+  sub.stdout.cancel(); sub.stderr.cancel();
+  const w = sub.stdin.getWriter();
+  const res = await fetch('codex-code-mode-host.zst?sha=' + want);
+  if (!res.ok) throw new Error('codex-code-mode-host.zst ' + res.status);
+  const reader = res.body.getReader(); let out = [];
+  const dec = new Decompress((chunk) => out.push(chunk));
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) dec.push(new Uint8Array(0), true); else dec.push(value);
+    for (const ch of out.splice(0)) await w.write(ch);
+    if (done) break;
+  }
+  await w.close(); await sub.ended;
+  const v = await sh(`cd /usr/local/bin && sum=$(sha256sum codex-code-mode-host.part | cut -d' ' -f1) && [ "$sum" = "${want}" ] && chmod 755 codex-code-mode-host.part && mv codex-code-mode-host.part codex-code-mode-host && sync && ` +
+    `[ "$(sha256sum codex-code-mode-host | cut -d' ' -f1)" = "${want}" ] && echo "${want}" > ${HOST_MARK} && chmod 644 ${HOST_MARK} && sync && echo OK || { echo "BAD $sum"; rm -f codex-code-mode-host.part; }`, { user: 'root', timeout: 300000 });
+  if (!v.stdout.includes('OK')) throw new Error('codex-code-mode-host checksum ' + v.stdout.trim());
+  await syncDisk();
+  S.diag.hostInstallMs = Math.round(performance.now() - t0);
+  return true;
+}
+async function runHostStep() {
+  try { S.diag.host = (await ensureHost()) ? 'ok' : 'none'; }
+  catch (e) { S.diag.host = 'fail'; S.diag.hostError = String(e && e.message || e); log('\n[code-mode host] ' + S.diag.hostError + '\n'); }
+  diag();
 }
 async function runCodexStep() {
   if (S.codexBusy) return; S.codexBusy = true;

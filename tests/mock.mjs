@@ -43,6 +43,26 @@ export function startMock(port = 18765) {
       const text = lastUserText(body), hasOut = inp.slice(lu + 1).some((it) => it && /function_call_output|custom_tool_call_output/.test(it.type || ''));
       const tools = (body.tools || []).map((t) => t.name || t.type);
       log.push(`POST ${req.url} user=${JSON.stringify(text.slice(0, 40))} toolOutput=${hasOut} tools=${tools.slice(0, 12).join(',')}`);
+      // code mode: the model calls the JS `exec` tool (custom tool), whose code runs a shell command through
+      // tools.exec_command inside codex-code-mode-host; the next request carries the output, echoed back as the reply.
+      if (/code mode/.test(text)) {
+        const outItem = inp.slice(lu + 1).find((it) => it && /custom_tool_call_output|function_call_output/.test(it.type || ''));
+        let evs2 = [{ type: 'response.created', response: { id: rid } }];
+        if (!outItem) {
+          const offered = (body.tools || []).some((t) => t.name === 'exec');
+          log.push('code mode: exec tool offered=' + offered);
+          evs2.push({ type: 'response.output_item.done', item: { type: 'custom_tool_call', id: 'ct_' + rid, call_id: 'cm_' + rid, name: 'exec',
+            input: 'text((await tools.exec_command({ cmd: "pwd" })).output);' } });
+        } else {
+          const o = outItem.output; const txt = typeof o === 'string' ? o : JSON.stringify(o);
+          log.push('code mode output: ' + txt.slice(0, 300));
+          evs2.push(...msg(rid, 'code mode said: ' + txt.slice(0, 400), ['code mode said: ' + txt.slice(0, 400)]));
+        }
+        evs2.push(done(rid));
+        const out2 = sse(evs2);
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'content-length': Buffer.byteLength(out2) });
+        return res.end(out2);
+      }
       if (/fail/.test(text) && !hasOut) { res.writeHead(400, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ error: { message: 'mock: bad request on purpose', type: 'invalid_request_error' } })); }
       let evs = [{ type: 'response.created', response: { id: rid } }];
       if (/edit/.test(text) && !hasOut) {   // apply_patch: a file change (custom tool when offered as one)
@@ -79,9 +99,9 @@ export function startMock(port = 18765) {
 }
 
 // config.toml for a scratch CODEX_HOME that talks to this mock (dummy key; never a real login)
-export function mockConfig(url) {
+export function mockConfig(url, extra = []) {
   return [
     'model = "mock-model"', 'model_provider = "mock"', 'approval_policy = "never"', 'sandbox_mode = "danger-full-access"', '',
     '[model_providers.mock]', 'name = "mock"', `base_url = "${url}"`, 'env_key = "OPENAI_API_KEY"', 'wire_api = "responses"',
-    'request_max_retries = 0', 'stream_max_retries = 0', ''].join('\n');
+    'request_max_retries = 0', 'stream_max_retries = 0', '', ...extra].join('\n');
 }
