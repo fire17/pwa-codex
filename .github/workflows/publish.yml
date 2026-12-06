@@ -62,6 +62,14 @@ jobs:
           get site-main _site || { echo "::error::no gated main build yet: refusing to publish a site without its main half"; exit 1; }
           rm -rf _site/dev
           if get site-dev _site/dev; then :; else echo "::notice::no dev build yet: /dev/ stays empty"; fi
+          # big blobs are shared: move the dev tree's blobs/<sha>.zst to the top-level blobs/ (dedup by content hash)
+          if [ -d _site/dev/blobs ]; then mkdir -p _site/blobs
+            for f in _site/dev/blobs/*.zst; do [ -e "$f" ] || continue; n=${f##*/}; if [ -e "_site/blobs/$n" ]; then echo "shared blob $n (already in main)"; else mv "$f" _site/blobs/; echo "dev-only blob $n"; fi; done
+            rm -rf _site/dev/blobs; fi
+          # every blob a channel's build.json names must exist where its blobBase points
+          for c in "" dev/; do [ -f "_site/${c}build.json" ] || continue; bb=$(jq -r '.blobBase // empty' "_site/${c}build.json"); [ -n "$bb" ] || continue
+            for k in codexRawSha256 hostRawSha256; do h=$(jq -r ".$k // empty" "_site/${c}build.json"); [ -n "$h" ] || continue
+              [ -s "_site/${c}${bb}${h}.zst" ] || { echo "::error::/${c} needs ${bb}${h}.zst, missing"; exit 1; }; done; done
           echo "published: main=$(jq -r .build _site/build.json) dev=$( [ -f _site/dev/build.json ] && jq -r .build _site/dev/build.json || echo none) (called by $CH run $RUN)"
           du -sh _site _site/dev 2>/dev/null || true
       - name: Expected builds
@@ -100,6 +108,11 @@ jobs:
             m=$(curl -fsSL -H 'Cache-Control: no-cache' "${base}build.json?t=$(date +%s%N)" | jq -r .build 2>/dev/null || true)
             d=none; [ "$DEV" = none ] || d=$(curl -fsSL -H 'Cache-Control: no-cache' "${base}dev/build.json?t=$(date +%s%N)" | jq -r .build 2>/dev/null || true)
             echo "live main=$m dev=$d (want $MAIN / $DEV)"
+            if [ "$m" = "$MAIN" ] && [ "$d" = "$DEV" ]; then   # the shared blobs each channel names must be served
+              for c in "" dev/; do [ "$c" = dev/ ] && [ "$DEV" = none ] && continue; j=$(curl -fsSL "${base}${c}build.json?t=$(date +%s%N)"); bb=$(echo "$j" | jq -r '.blobBase // empty'); [ -n "$bb" ] || continue
+                for k in codexRawSha256 hostRawSha256; do h=$(echo "$j" | jq -r ".$k // empty"); [ -n "$h" ] || continue
+                  code=$(curl -s -o /dev/null -r 0-0 -w '%{http_code}' "${base}${c}${bb}${h}.zst?t=$(date +%s%N)"); echo "blob /${c}${bb}${h:0:12}... -> $code"; [ "$code" = 206 ] || [ "$code" = 200 ] || { echo "::error::blob ${c}${bb}${h}.zst not served ($code)"; exit 1; }; done; done
+            fi
             if [ "$m" = "$MAIN" ] && [ "$d" = "$DEV" ]; then echo "### live: main $m, dev $d (verified $(( $(date +%s) - t0 ))s after deploy)" >> "$GITHUB_STEP_SUMMARY"; exit 0; fi
             sleep 5
           done
