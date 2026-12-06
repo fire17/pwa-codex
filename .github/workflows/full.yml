@@ -46,7 +46,8 @@ jobs:
           while kill -0 "$pid" 2>/dev/null; do sleep 1; done
           tail -5 deps.log
           npx playwright --version && [ -d node_modules/@mercuryworkshop/wisp-js ] && ls ~/.cache/ms-playwright | grep -q ${{ matrix.browser }}
-      - name: Full smoke (boot, codex --version, exec 401 via local Wisp relay, live stream vs a mock API, tmux, accounts, reload from cache)
+      - id: suite
+        name: Full smoke (boot, codex --version, exec 401 via local Wisp relay, live stream vs a mock API, tmux, accounts, reload from cache)
         working-directory: tests
         run: |
           set -o pipefail
@@ -66,13 +67,23 @@ jobs:
       - name: Summary
         if: always()
         working-directory: tests
+        shell: bash {0}   # no -e: this step decides pass/fail explicitly
+        env: { SUITE: '${{ steps.suite.outcome }}', BR: '${{ matrix.browser }}' }
         run: |
-          res=$(grep -hE '^RESULT' smoke.log 2>/dev/null | tail -1 || true); fails=$(grep -hE '^FAIL' smoke.log 2>/dev/null || true)   # no FAIL lines is not an error (bash -e)
-          { if [ -n "$fails" ] || ! echo "$res" | grep -q ' PASS$'; then echo "# ❌ FULL SUITE FAILED (${{ matrix.browser }})"; echo; echo "Deploy was NOT blocked (the fast gate in pages.yml decides deploy), but this commit has failing checks:"; echo '```'; echo "${fails:-$res}"; [ -n "$res" ] || echo "no RESULT line: the suite did not finish"; echo '```'
-              else echo "# ✅ full suite green (${{ matrix.browser }})"; fi
-            echo "## ${{ matrix.browser }} (full suite)"; echo '```'; grep -hE '^(RESULT|FIRST|REPEAT|PASS|FAIL|INFO)' smoke.log || true; echo '```'
-            if [ -f smoke-opfs.log ]; then echo "## DIAGNOSTIC (OPFS, expected to lose data; never gates anything)"; echo '```'; grep -hE '^\[DIAGNOSTIC-OPFS\] (RESULT|FAIL)' smoke-opfs.log || true; echo '```'; fi; } >> "$GITHUB_STEP_SUMMARY"
-          echo "$fails" | while read -r l; do [ -n "$l" ] && echo "::error title=FULL SUITE ${{ matrix.browser }}::$l"; done; true
+          clean() { tr -d '\r' | sed 's/[[:space:]]*$//'; }
+          res=$(grep -hE '^RESULT' smoke.log 2>/dev/null | clean | tail -1)
+          fails=$(grep -hE '^FAIL' smoke.log 2>/dev/null | clean)
+          # green = the suite step succeeded AND (RESULT ... PASS, or no RESULT line but no FAIL lines either)
+          if [ "$SUITE" = success ] && [ -z "$fails" ] && { [ -z "$res" ] || [[ "$res" == *" PASS" ]]; }; then green=1; else green=0; fi
+          { if [ $green = 1 ]; then echo "# ✅ full suite green ($BR)"
+            else echo "# ❌ FULL SUITE FAILED ($BR)"; echo; echo "Deploy was NOT blocked (the fast gate in pages.yml decides deploy), but this commit has failing checks (suite step: $SUITE):"; echo '```'; echo "${fails:-${res:-no RESULT line: the suite did not finish}}"; echo '```'; fi
+            echo "## $BR (full suite)"; echo '```'; grep -hE '^(RESULT|FIRST|REPEAT|PASS|FAIL|INFO)' smoke.log 2>/dev/null; echo '```'
+            if [ -f smoke-opfs.log ]; then echo "## DIAGNOSTIC (OPFS, expected to lose data; never gates anything)"; echo '```'; grep -hE '^\[DIAGNOSTIC-OPFS\] (RESULT|FAIL)' smoke-opfs.log; echo '```'; fi; } >> "$GITHUB_STEP_SUMMARY"
+          if [ $green = 0 ]; then
+            if [ -n "$fails" ]; then printf '%s\n' "$fails" | while read -r l; do echo "::error title=FULL SUITE $BR::$l"; done
+            else echo "::error title=FULL SUITE $BR::${res:-suite step $SUITE, no RESULT line}"; fi
+          fi
+          exit 0   # the suite step itself carries the red status; the summary never fails on its own
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
