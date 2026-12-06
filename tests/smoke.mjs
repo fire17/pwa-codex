@@ -27,7 +27,11 @@ const page = await ctx.newPage();
 page.on('console', (m) => { const t = m.text(); if (/error|fail|\[host\]|boot/i.test(t)) console.log('console:', t.slice(0, 300)); });
 page.on('pageerror', (e) => console.log('pageerror:', String(e).slice(0, 300)));
 const consoleErrors = [];
-page.on('console', (m) => { if (m.type() === 'error') consoleErrors.push(m.text().slice(0, 200)); });
+// Browser-engine notices that are not app errors (exact text). WebKit does not know the standard
+// interactive-widget viewport key (Chromium/Android do) and reports it at error level.
+const ENGINE_NOTICES = [/^Viewport argument key "interactive-widget" not recognized and ignored\.$/];
+page.on('console', (m) => { if (m.type() !== 'error') return; const t = m.text();
+  if (ENGINE_NOTICES.some((r) => r.test(t))) console.log('INFO ignored engine notice:', t.slice(0, 200)); else consoleErrors.push(t.slice(0, 200)); });
 page.on('pageerror', (e) => consoleErrors.push('pageerror: ' + String(e).slice(0, 200)));
 out.version = browser.version();
 
