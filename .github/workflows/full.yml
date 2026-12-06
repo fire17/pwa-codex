@@ -67,7 +67,7 @@ jobs:
         if: always()
         working-directory: tests
         run: |
-          res=$(grep -hE '^RESULT' smoke.log 2>/dev/null | tail -1); fails=$(grep -hE '^FAIL' smoke.log 2>/dev/null)
+          res=$(grep -hE '^RESULT' smoke.log 2>/dev/null | tail -1 || true); fails=$(grep -hE '^FAIL' smoke.log 2>/dev/null || true)   # no FAIL lines is not an error (bash -e)
           { if [ -n "$fails" ] || ! echo "$res" | grep -q ' PASS$'; then echo "# ❌ FULL SUITE FAILED (${{ matrix.browser }})"; echo; echo "Deploy was NOT blocked (the fast gate in pages.yml decides deploy), but this commit has failing checks:"; echo '```'; echo "${fails:-$res}"; [ -n "$res" ] || echo "no RESULT line: the suite did not finish"; echo '```'
               else echo "# ✅ full suite green (${{ matrix.browser }})"; fi
             echo "## ${{ matrix.browser }} (full suite)"; echo '```'; grep -hE '^(RESULT|FIRST|REPEAT|PASS|FAIL|INFO)' smoke.log || true; echo '```'
