@@ -38,7 +38,7 @@ jobs:
       id-token: write
     environment:
       name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
+      url: ${{ steps.deploy.outputs.page_url }}dev/
     steps:
       - name: Combine the newest gated main + newest dev
         env:
@@ -63,8 +63,41 @@ jobs:
           if get site-dev _site/dev; then :; else echo "::notice::no dev build yet: /dev/ stays empty"; fi
           echo "published: main=$(jq -r .build _site/build.json) dev=$( [ -f _site/dev/build.json ] && jq -r .build _site/dev/build.json || echo none) (called by $CH run $RUN)"
           du -sh _site _site/dev 2>/dev/null || true
-      - uses: actions/upload-pages-artifact@v3
-        with: { path: _site, name: 'github-pages-${{ inputs.channel || ''dev'' }}-${{ github.run_id }}-${{ github.run_attempt }}', retention-days: 1 }
-      - id: deploy
-        uses: actions/deploy-pages@v4
-        with: { artifact_name: 'github-pages-${{ inputs.channel || ''dev'' }}-${{ github.run_id }}-${{ github.run_attempt }}' }
+      - name: Expected builds
+        id: want
+        run: |
+          echo "main=$(jq -r .build _site/build.json)" >> "$GITHUB_OUTPUT"
+          echo "dev=$( [ -f _site/dev/build.json ] && jq -r .build _site/dev/build.json || echo none)" >> "$GITHUB_OUTPUT"
+      - id: upload
+        uses: actions/upload-pages-artifact@v3
+        with: { path: _site, name: 'github-pages-${{ github.run_id }}-${{ github.run_attempt }}', retention-days: 1 }
+      # Not actions/deploy-pages: it always sends GITHUB_SHA as the build version, and a dev publish runs at main's head
+      # sha, so Pages saw the same version as the live deployment and kept the old content (run 47626682990 reported
+      # success, /dev/ stayed b886b1c). Same API call with a unique version per publish.
+      - name: Deploy (unique build version)
+        id: deploy
+        env: { GH_TOKEN: '${{ github.token }}', ART: '${{ steps.upload.outputs.artifact_id }}' }
+        run: |
+          set -euo pipefail
+          R=$GITHUB_REPOSITORY; V="$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          oidc=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL" | jq -r .value)
+          d=$(jq -n --arg a "$ART" --arg v "$V" --arg o "$oidc" '{artifact_id: ($a|tonumber), pages_build_version: $v, oidc_token: $o}' | gh api -X POST "repos/$R/pages/deployments" --input -)
+          id=$(echo "$d" | jq -r '.id // (.status_url|split("/")|last)'); url=$(echo "$d" | jq -r .page_url)
+          echo "deployment $id version $V artifact $ART -> $url"; echo "page_url=$url" >> "$GITHUB_OUTPUT"
+          for i in $(seq 1 120); do
+            st=$(gh api "repos/$R/pages/deployments/$id" -q .status); echo "status $st"
+            case "$st" in succeed) exit 0;; deployment_failed|deployment_content_failed|deployment_cancelled|deployment_lost|deployment_attempt_error|deployment_perms_error|*error*) echo "::error::Pages deployment $st"; exit 1;; esac
+            sleep 5
+          done; echo "::error::Pages deployment timed out"; exit 1
+      - name: Verify live (cache-busted build.json of both halves)
+        env: { MAIN: '${{ steps.want.outputs.main }}', DEV: '${{ steps.want.outputs.dev }}', URL: '${{ steps.deploy.outputs.page_url }}' }
+        run: |
+          base="${URL%/}/"; base="${base/http:/https:}"; t0=$(date +%s)
+          for i in $(seq 1 60); do
+            m=$(curl -fsSL -H 'Cache-Control: no-cache' "${base}build.json?t=$(date +%s%N)" | jq -r .build 2>/dev/null || true)
+            d=none; [ "$DEV" = none ] || d=$(curl -fsSL -H 'Cache-Control: no-cache' "${base}dev/build.json?t=$(date +%s%N)" | jq -r .build 2>/dev/null || true)
+            echo "live main=$m dev=$d (want $MAIN / $DEV)"
+            if [ "$m" = "$MAIN" ] && [ "$d" = "$DEV" ]; then echo "### live: main $m, dev $d (verified $(( $(date +%s) - t0 ))s after deploy)" >> "$GITHUB_STEP_SUMMARY"; exit 0; fi
+            sleep 5
+          done
+          echo "::error::live site does not serve the published builds (main=$m dev=$d, want $MAIN / $DEV)"; exit 1
