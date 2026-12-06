@@ -1,7 +1,8 @@
 name: pages
 
 # FAST GATE: build the site, run the short WebKit smoke subset (boot -> ready, codex --version, home + chat render,
-# one chat turn against a mock API, no console errors) and deploy to GitHub Pages when it is green.
+# one chat turn against a mock API, no console errors). Only when it is green is the tree uploaded as "site-main" and
+# published (publish.yml) at /pwa-codex/, together with the newest untested dev build at /pwa-codex/dev/ (dev.yml).
 # The complete smoke suite (both browsers, every group, reload persistence, accounts, live stream, tmux) runs in
 # full.yml on the same push and nightly. It reports loudly but never blocks this deploy.
 on:
@@ -19,6 +20,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions: { contents: read }
+    outputs: { fresh: '${{ steps.fresh.outputs.ok }}' }
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -34,8 +36,6 @@ jobs:
           nohup bash -c 'npm install --no-audit --no-fund --before=2026-11-14 >/dev/null && for i in 1 2 3; do npx playwright install --with-deps webkit && exit 0; sleep 10; done; exit 1; ' > deps.log 2>&1 &
           echo $! > deps.pid
       - uses: ./.github/actions/build-site
-      - uses: actions/upload-pages-artifact@v3
-        with: { path: _site }
       - name: Wait for test deps
         working-directory: tests
         run: |
@@ -51,6 +51,20 @@ jobs:
           nohup npx wisp-js-server -H 127.0.0.1 -P 5001 -L WARN -O '{"allow_private_ips":true}' > wisp.log 2>&1 &   # private IPs: the CI-only mock Responses API on the runner's LAN address
           for i in $(seq 1 40); do curl -sf -o /dev/null http://127.0.0.1:8080/ && (echo > /dev/tcp/127.0.0.1/5001) 2>/dev/null && break; sleep 0.5; done   # site + relay up
           node smoke.mjs webkit fast 2>&1 | tee smoke.log
+      # Gates run in parallel, so an older commit's gate can finish after a newer one: only the head of main becomes site-main.
+      - name: Still the newest main?
+        id: fresh
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          head=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" -q .sha)
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$head" != "$GITHUB_SHA" ]; then
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=deploy skipped::${GITHUB_SHA::7} is not the head of main (${head::7}); that newer run deploys."
+          else echo "ok=true" >> "$GITHUB_OUTPUT"; fi
+      - name: Upload the gated tree (site-main)
+        if: steps.fresh.outputs.ok == 'true'
+        uses: actions/upload-pages-artifact@v3
+        with: { path: _site, name: site-main, retention-days: 90 }
       - name: Summary
         if: always()
         working-directory: tests
@@ -70,30 +84,7 @@ jobs:
 
   deploy:
     needs: gate
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    # Deploys are serialized (never two at once). A newer push's deploy waits for the running one.
-    concurrency:
-      group: pwa-codex-pages-deploy
-      cancel-in-progress: false
-    permissions:
-      contents: read
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
-    steps:
-      # Gates run in parallel, so an older commit's gate can finish after a newer one: never deploy over a newer main.
-      - name: Still the newest main?
-        id: fresh
-        env: { GH_TOKEN: '${{ github.token }}' }
-        run: |
-          head=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" -q .sha)
-          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$head" != "$GITHUB_SHA" ]; then
-            echo "ok=false" >> "$GITHUB_OUTPUT"
-            echo "::notice title=deploy skipped::${GITHUB_SHA::7} is not the head of main (${head::7}); that newer run deploys."
-          else echo "ok=true" >> "$GITHUB_OUTPUT"; fi
-      - id: deploy
-        if: steps.fresh.outputs.ok == 'true'
-        uses: actions/deploy-pages@v4
+    if: needs.gate.outputs.fresh == 'true'
+    permissions: { contents: read, actions: read, pages: write, id-token: write }
+    uses: ./.github/workflows/publish.yml
+    with: { run_id: '${{ github.run_id }}', channel: main }

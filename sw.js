@@ -1,17 +1,22 @@
 // Offline shell + cross-origin isolation (COOP/COEP added to same-origin responses, like coi-serviceworker).
 // __BUILD__ is replaced by the commit SHA in CI, so every deploy gets a fresh cache.
-const CACHE = 'pwacodex-__BUILD__';
+// Channel: 'main' at /pwa-codex/, others (e.g. 'dev') at /pwa-codex/<channel>/ with their own SW scope and caches.
+const CHANNEL = '__CHANNEL__';
+const NS = CHANNEL === 'main' ? '' : '-' + CHANNEL;
+const CACHE = 'pwacodex' + NS + '-__BUILD__';
 const SHELL = ['./', 'index.html', 'app.js?v=__BUILD__', 'build.json?v=__BUILD__', 'manifest.webmanifest', 'icon.svg', 'icon-180.png',
   'icon-192.png', 'icon-512.png', 'icon-maskable-512.png', 'logo.svg', 'vendor/xterm.js', 'vendor/xterm.css', 'vendor/addon-fit.js', 'vendor/fzstd.mjs', 'unkernel/web.mjs', 'unkernel/_chunks/core.mjs', 'unkernel/unkernel.wasm', 'alpine.erofs'];
 // codex.zst (86 MB) is cached after the first download, so a lost Linux disk never means a second download.
-const KEEP = 'pwacodex-blobs';   // survives deploys; keyed by the build's codex sha in the URL query
+const KEEP = 'pwacodex-blobs' + NS;   // survives deploys; keyed by the build's codex sha in the URL query
 const NO_CACHE = /^$/;
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).catch(() => {}).then(() => self.skipWaiting()));
 });
 self.addEventListener('activate', (e) => {
-  e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== CACHE && k !== KEEP).map((k) => caches.delete(k)))).then(() => self.clients.claim()));
+  // caches are per origin, shared by every channel: only this channel's old caches are dropped
+  const chan = (k) => { const m = /^pwacodex-blobs-([a-z]+)$/.exec(k) || /^pwacodex-([a-z]+)-[0-9a-z]+$/.exec(k); return m ? m[1] : 'main'; };
+  e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== CACHE && k !== KEEP && chan(k) === CHANNEL).map((k) => caches.delete(k)))).then(() => self.clients.claim()));
 });
 
 function isolate(res) {
@@ -65,6 +70,9 @@ self.addEventListener('fetch', (e) => {
   const req = e.request;
   if (req.method !== 'GET') return;
   if (req.cache === 'only-if-cached' && req.mode !== 'same-origin') return;
-  if (new URL(req.url).origin !== location.origin) return;   // cross-origin: CORS as usual
+  const u = new URL(req.url);
+  if (u.origin !== location.origin) return;   // cross-origin: CORS as usual
+  // the main SW's scope (/pwa-codex/) also covers /pwa-codex/dev/: leave those requests to the dev channel's own SW
+  if (!NS && u.pathname.startsWith(new URL('dev/', self.registration.scope).pathname)) return;
   e.respondWith(handle(req));
 });

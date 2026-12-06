@@ -4,6 +4,10 @@ import * as U from './unkernel/web.mjs';
 import { Decompress } from './vendor/fzstd.mjs';
 
 const BUILD = '__BUILD__';
+// Release channel: 'main' (/pwa-codex/) or e.g. 'dev' (/pwa-codex/dev/, untested builds). A non-main channel keeps its own
+// storage names (localStorage, IndexedDB, caches, disk lock, data disk) so it never touches the main install's data or login.
+const CHANNEL = '__CHANNEL__';
+const NS = CHANNEL === 'main' ? '' : '-' + CHANNEL;
 const B = await fetch('build.json?v=' + BUILD, { cache: 'no-store' }).then((r) => r.json()).catch(() => ({}));
 const $ = (s) => document.querySelector(s);
 const qs = new URLSearchParams(location.search);
@@ -74,7 +78,7 @@ function renderGates() {
 }
 function diag() {
   const d = S.diag;
-  const line = [S.codexVersion, `build ${BUILD}`, d.relay && `relay ${d.relay}`, d.disk && `disk ${d.disk}`, d.ram && `RAM ${d.ram} MiB`, d.acct && `user ${d.acct}`, S.vm && `turns ≤${turnCap()}`,
+  const line = [S.codexVersion, `build ${BUILD}${NS ? ' (' + CHANNEL + ')' : ''}`, d.relay && `relay ${d.relay}`, d.disk && `disk ${d.disk}`, d.ram && `RAM ${d.ram} MiB`, d.acct && `user ${d.acct}`, S.vm && `turns ≤${turnCap()}`,
     `COI ${self.crossOriginIsolated ? 'on' : 'off'}`, d.authBackup && `auth ${d.authBackup}`, d.boot && `boot ${d.boot} ms`,
     d.codexInstallMs && `codex ${d.codexFrom} ${(d.codexInstallMs / 1000).toFixed(1)} s`].filter(Boolean).join(' · ');
   $('#diag').textContent = line; $('#wversion').textContent = line; $('#homeVersion').textContent = line;
@@ -180,12 +184,12 @@ async function boot() {
   const net = relay.url ? { kind: 'net', backend: { kind: 'wisp', servers: relay.url } } : undefined;
   // Persistent data disk (kwdata): OPFS in a worker, else IndexedDB, else memory only. One tab owns it.
   let haveLock = true;
-  if (navigator.locks) haveLock = await new Promise((res) => navigator.locks.request('pwa-codex-disk', { ifAvailable: true }, (l) => { res(!!l); return l ? new Promise(() => {}) : null; }));
+  if (navigator.locks) haveLock = await new Promise((res) => navigator.locks.request('pwa-codex-disk' + NS, { ifAvailable: true }, (l) => { res(!!l); return l ? new Promise(() => {}) : null; }));
   const DISK = 1536 * 1024 * 1024;
   const plans = [
     // WebKit (all iOS browsers) drops recent OPFS writes across a reload (CI, run 47554212377); IndexedDB holds them.
-    haveLock && qs.get('disk') !== 'idb' && (qs.get('disk') === 'opfs' || !IS_WEBKIT) && { worker: true, disk: 'opfs', disks: [{ kind: 'data', template: 'bundled', backend: 'opfs', size: DISK }] },
-    haveLock && { worker: true, disk: 'idb', disks: [{ kind: 'data', template: 'bundled', backend: 'idb', size: DISK }] },
+    haveLock && qs.get('disk') !== 'idb' && (qs.get('disk') === 'opfs' || !IS_WEBKIT) && { worker: true, disk: 'opfs', disks: [{ kind: 'data', template: 'bundled', backend: 'opfs', size: DISK, ...(NS ? { name: 'kwdata' + NS } : {}) }] },
+    haveLock && { worker: true, disk: 'idb', disks: [{ kind: 'data', template: 'bundled', backend: 'idb', size: DISK, ...(NS ? { name: 'kwdata' + NS } : {}) }] },
     { worker: true, disk: 'memory', disks: [] },
     { worker: false, disk: 'memory', disks: [] },
   ].filter(Boolean);
@@ -249,7 +253,7 @@ const ACCT_SH = [
   '  chown -R 10001:10001 $H; chmod 700 $H; echo MIGRATED; }',
   'scan() { for d in /home/codex[0-9]*; do [ -d "$d" ] || continue; n=${d#/home/codex}; case $n in *[!0-9]*) continue;; esac; mk $n >/dev/null; if [ -s $d/.codex/auth.json ]; then echo "ACCT $n in"; else echo "ACCT $n out"; fi; done; }',
 ].join('\n');
-function saveAccts() { try { localStorage.setItem('pwa-codex-accounts', JSON.stringify(A.list.map((x) => ({ n: x.n, label: x.label || '', createdAt: x.createdAt || 0 })))); localStorage.setItem('pwa-codex-cur', String(A.cur)); } catch {} }
+function saveAccts() { try { localStorage.setItem('pwa-codex-accounts' + NS, JSON.stringify(A.list.map((x) => ({ n: x.n, label: x.label || '', createdAt: x.createdAt || 0 })))); localStorage.setItem('pwa-codex-cur' + NS, String(A.cur)); } catch {} }
 async function scanAccounts(ensure = []) {
   const r = await sh(ACCT_SH + '\nmigrate; for n in ' + (ensure.map(Number).filter((n) => n > 0).join(' ') || ':') + '; do [ "$n" = : ] || mk $n >/dev/null; done; scan', { user: 'root', timeout: 180000 });
   const sc = { in: [], out: [] };
@@ -260,13 +264,13 @@ async function scanAccounts(ensure = []) {
 async function ensureUser(n) { const r = await sh(ACCT_SH + '\nmk ' + Number(n), { user: 'root', timeout: 120000 }); if (!/MK_OK/.test(r.stdout)) throw new Error('could not create Linux user codex' + n + ': ' + (r.stdout + r.stderr).trim().slice(-200));
   A.scan = A.scan || { in: [], out: [] }; if (!A.scan.in.includes(Number(n)) && !A.scan.out.includes(Number(n))) A.scan.out.push(Number(n)); }
 async function setupAccounts() {
-  let saved = []; try { saved = JSON.parse(localStorage.getItem('pwa-codex-accounts') || '[]') || []; } catch {}
+  let saved = []; try { saved = JSON.parse(localStorage.getItem('pwa-codex-accounts' + NS) || '[]') || []; } catch {}
   const sc = await scanAccounts(saved.map((x) => x.n));
   const all = [...new Set([...sc.in, ...sc.out])];
   A.list = saved.filter((x) => all.includes(x.n));
   for (const n of sc.in) if (!A.list.some((x) => x.n === n)) A.list.push({ n, label: '', createdAt: Date.now() });
   for (const x of A.list) x.signedIn = sc.in.includes(x.n);
-  let cur = 0; try { cur = Number(localStorage.getItem('pwa-codex-cur')) || 0; } catch {}
+  let cur = 0; try { cur = Number(localStorage.getItem('pwa-codex-cur' + NS)) || 0; } catch {}
   if (!all.includes(cur)) cur = sc.in[0] || sc.out[0] || 1;
   if (!all.includes(cur)) await ensureUser(cur);
   A.cur = cur; A.ready = true; saveAccts();
@@ -343,7 +347,7 @@ async function ensureCodex() {
   step('codex', 'run', WHY[c.why] || WHY.BROKEN);
   await sh('rm -f /usr/local/lib/codex.sha256 /usr/local/bin/codex.part', { user: 'root' }).catch(() => {});
   S.codexSource = 'download';
-  try { const kc = await caches.open('pwacodex-blobs'); if (await kc.match(new URL('codex.zst?sha=' + want, location.href).href)) S.codexSource = 'cache'; } catch {}
+  try { const kc = await caches.open('pwacodex-blobs' + NS); if (await kc.match(new URL('codex.zst?sha=' + want, location.href).href)) S.codexSource = 'cache'; } catch {}
   const verb = S.codexSource === 'cache' ? 'installing' : 'downloading';
   const t0 = performance.now();
   const total = B.codexZstBytes || 0;
@@ -542,7 +546,7 @@ async function fetchCards() {
 
 // ---------- auth backup: ~/.codex/auth.json mirrored to this origin's IndexedDB (never logged or shown) ----------
 function kv(mode, fn) {
-  return new Promise((res, rej) => { const o = indexedDB.open('pwa-codex-kv', 1);
+  return new Promise((res, rej) => { const o = indexedDB.open('pwa-codex-kv' + NS, 1);
     o.onupgradeneeded = () => o.result.createObjectStore('kv');
     o.onerror = () => rej(o.error);
     o.onsuccess = () => { const tx = o.result.transaction('kv', mode); const r = fn(tx.objectStore('kv')); tx.oncomplete = () => res(r && r.result); tx.onerror = () => rej(tx.error); }; });
@@ -930,7 +934,7 @@ const engineOf = (c) => (c && ({ tui: 'simple' }[c.engine] || (ENGINES.includes(
 const isTui = (c) => engineOf(c) === 'simple' || engineOf(c) === 'full';
 function defaultEngine() {
   const p = qs.get('engine'); if (ENGINES.includes(p) && p !== 'full') return p;
-  try { const v = localStorage.getItem('pwa-codex-engine'); if (ENGINES.includes(v) && v !== 'full') return v; } catch {}
+  try { const v = localStorage.getItem('pwa-codex-engine' + NS); if (ENGINES.includes(v) && v !== 'full') return v; } catch {}
   return 'simple';
 }
 function engineStatus(e) {
@@ -943,7 +947,7 @@ function chatStarted(c) { return !!(c && (c.sessionId || (c.items && c.items.som
 function setEngine(c, e) {
   if (!ENGINES.includes(e)) return false;
   if (e === 'full') { if (c) addItem(c, 'info', 'Full needs the complete Codex package, which the browser build does not ship. Simple runs the same Codex.'); return false; }
-  try { localStorage.setItem('pwa-codex-engine', e); } catch {}
+  try { localStorage.setItem('pwa-codex-engine' + NS, e); } catch {}
   if (c && !chatStarted(c)) { c.engine = e; c.dirty = true; saveConvs(); if (C.cur === c) renderChatState(); renderHome(); return true; }
   if (c && engineOf(c) !== e) addItem(c, 'info', `New chats will use ${ENGINE_TAG[e]}. This chat stays on ${ENGINE_TAG[engineOf(c)]}.`);
   return false;
@@ -992,7 +996,7 @@ async function loadConvs() {
   let changed = false;
   for (const c of C.list) if (c.state === 'waiting') { c.state = 'idle'; changed = true; }
   for (const c of C.list) if (c.state === 'running') { c.state = isTui(c) ? 'idle' : 'error'; c.error = isTui(c) ? '' : 'Stopped: the app was closed or reloaded'; changed = true; }
-  const old = localStorage.getItem('pwa-codex-thread');   // the single chat of earlier builds becomes a conversation
+  const old = localStorage.getItem('pwa-codex-thread' + NS);   // the single chat of earlier builds becomes a conversation
   if (old && /^[0-9a-f-]{8,64}$/i.test(old) && !C.list.some((c) => c.sessionId === old)) { C.list.push(newConvObj({ title: 'Earlier chat', sessionId: old })); C.list[C.list.length - 1].items = null; changed = true; }
   C.loaded = true; S.diag.convs = C.list.length;
   if (changed) saveConvs(0);

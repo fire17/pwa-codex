@@ -2,7 +2,11 @@ name: build-site
 description: >-
   Fetch the pinned inputs (cached between runs; every pinned hash is re-checked on every run, cache hit or not;
   the Alpine image is fetched fresh each run by unkernel's fetchDistro, which checks size + SHA-256) and
-  assemble the site into _site. Shared by pages.yml (fast gate + deploy) and full.yml (full suite).
+  assemble the site into _site. Shared by pages.yml (fast gate + deploy), full.yml (full suite) and dev.yml (dev channel).
+inputs:
+  channel:
+    description: "release channel: main (/pwa-codex/) or dev (/pwa-codex/dev/, own SW scope, caches, storage and data disk)"
+    default: main
 runs:
   using: composite
   steps:
@@ -73,6 +77,7 @@ runs:
         key: ${{ steps.cache.outputs.cache-primary-key }}
     - name: Assemble site
       shell: bash
+      env: { CH: '${{ inputs.channel }}' }
       run: |
         set -euo pipefail
         S=_site; B=${GITHUB_SHA::7}
@@ -91,8 +96,10 @@ runs:
         n=$(( $(stat -c %s dl/codex) / 65536 )); offs="0 $((n/7)) $((2*n/7)) $((3*n/7)) $((4*n/7)) $((5*n/7)) $((6*n/7)) $((n-1))"
         samp=$(for o in $offs; do dd if=dl/codex bs=65536 skip=$o count=1 2>/dev/null; done | sha256sum | cut -d' ' -f1)
         offj=$(echo $offs | sed 's/ /,/g')
-        printf '{"build":"%s","codexVersion":"0.174.0","codexRawSha256":"%s","codexRawBytes":%s,"codexZstBytes":%s,"codexSampleOffsets":[%s],"codexSampleSha256":"%s","unkernel":"%s","tmuxApks":[%s]}\n' \
+        printf '{"build":"%s","channel":"'"$CH"'","codexVersion":"0.174.0","codexRawSha256":"%s","codexRawBytes":%s,"codexZstBytes":%s,"codexSampleOffsets":[%s],"codexSampleSha256":"%s","unkernel":"%s","tmuxApks":[%s]}\n' \
           "$B" "$raw" "$(stat -c %s dl/codex)" "$(stat -c %s dl/codex.zst)" "$offj" "$samp" "$UNKERNEL_VERSION" "$apks" > $S/build.json
-        sed -i "s/__BUILD__/$B/g" $S/index.html $S/app.js $S/sw.js
-        if grep -rl __BUILD__ $S; then echo "::error::__BUILD__ left"; exit 1; fi
+        [[ "$CH" =~ ^[a-z]+$ ]] || { echo "::error::bad channel '$CH'"; exit 1; }
+        sed -i "s/__BUILD__/$B/g; s/__CHANNEL__/$CH/g" $S/index.html $S/app.js $S/sw.js
+        if [ "$CH" != main ]; then sed -i "s/\"name\": \"PWA Codex\"/\"name\": \"PWA Codex ($CH)\"/; s/\"short_name\": \"Codex\"/\"short_name\": \"Codex $CH\"/" $S/manifest.webmanifest; grep -q "($CH)" $S/manifest.webmanifest || { echo "::error::manifest not renamed"; exit 1; }; fi
+        if grep -rlE '__BUILD__|__CHANNEL__' $S; then echo "::error::__BUILD__/__CHANNEL__ left"; exit 1; fi
         cat $S/build.json; (cd $S && find . -type f -printf '%s\t%p\n' | sort -k2 && du -sh .)

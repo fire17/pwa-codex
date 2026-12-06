@@ -1,0 +1,36 @@
+name: dev
+
+# DEV CHANNEL (no tests): every push to the dev branch builds the site for /pwa-codex/dev/ and uploads it as site-dev;
+# publish.yml (on main, triggered by this run's completion) deploys it at once with the newest GATED main build at /pwa-codex/. The dev page has its own service-worker scope,
+# caches, localStorage/IndexedDB names, disk lock and data disk (kwdata-dev), so it never touches the main install.
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: { contents: read }
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: { node-version: '24.11.0' }
+      - uses: ./.github/actions/build-site
+        with: { channel: dev }
+      - name: Still the newest dev?
+        id: fresh
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          head=$(gh api "repos/$GITHUB_REPOSITORY/commits/dev" -q .sha)
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$head" != "$GITHUB_SHA" ]; then
+            echo "ok=false" >> "$GITHUB_OUTPUT"; echo "::notice title=publish skipped::${GITHUB_SHA::7} is not the head of dev (${head::7})"
+          else echo "ok=true" >> "$GITHUB_OUTPUT"; fi
+      - name: Upload the dev tree (site-dev)
+        if: steps.fresh.outputs.ok == 'true'
+        uses: actions/upload-pages-artifact@v3
+        with: { path: _site, name: site-dev, retention-days: 90 }
+

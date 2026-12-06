@@ -1,0 +1,70 @@
+name: publish
+
+# One GitHub Pages deployment holds both channels:
+#   /pwa-codex/      = the newest main build that PASSED the fast gate (artifact "site-main", uploaded by pages.yml only after the gate)
+#   /pwa-codex/dev/  = the newest dev build, untested (artifact "site-dev", uploaded by dev.yml)
+# Both pages.yml (after its gate) and dev.yml call this. It assembles the newest site-main + newest site-dev and deploys.
+# Serialized: never two deploys at once; a queued deploy always republishes the newest of both halves.
+# The github-pages environment only accepts main, so dev.yml does not deploy itself: this workflow (on main) runs
+# when a dev run completes (workflow_run runs in main's context) and publishes its site-dev with the newest site-main.
+on:
+  workflow_run:
+    workflows: [dev]
+    types: [completed]
+  workflow_call:
+    inputs:
+      run_id:
+        description: the calling run (for the log); each half is the newest site-main / site-dev artifact
+        type: string
+        required: false
+      channel:
+        type: string
+        required: false
+
+permissions: {}
+
+jobs:
+  deploy:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    concurrency:
+      group: pwa-codex-pages-deploy
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Combine the newest gated main + newest dev
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ inputs.run_id || github.event.workflow_run.id }}
+          CH: ${{ inputs.channel || 'dev' }}
+        run: |
+          set -euo pipefail
+          R=$GITHUB_REPOSITORY
+          # newest artifact of that name (not expired); main's is only ever uploaded after a green gate
+          newest() { gh api "repos/$R/actions/artifacts?name=$1&per_page=20" -q '[.artifacts[]|select(.expired|not)]|sort_by(.created_at)|last|"\(.id) \(.workflow_run.id) \(.workflow_run.head_sha[:7]) \(.created_at)"'; }
+          get() {   # $1 name, $2 dest
+            local a; a=$(newest "$1"); [ -n "$a" ] && [ "$a" != null ] || { echo "no $1 artifact yet"; return 1; }
+            set -- "$1" "$2" $a
+            echo "$1: artifact $3 from run $4 (${5}) at $6"; echo "| $1 | run $4 | ${5} | $6 |" >> "$GITHUB_STEP_SUMMARY"
+            gh api "repos/$R/actions/artifacts/$3/zip" > "$1.zip"; mkdir -p x-$1 && unzip -q "$1.zip" -d x-$1
+            mkdir -p "$2" && tar -xf x-$1/artifact.tar -C "$2"
+          }
+          echo "| tree | from | commit | built |" >> "$GITHUB_STEP_SUMMARY"; echo "|---|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          get site-main _site || { echo "::error::no gated main build yet: refusing to publish a site without its main half"; exit 1; }
+          rm -rf _site/dev
+          if get site-dev _site/dev; then :; else echo "::notice::no dev build yet: /dev/ stays empty"; fi
+          echo "published: main=$(jq -r .build _site/build.json) dev=$( [ -f _site/dev/build.json ] && jq -r .build _site/dev/build.json || echo none) (called by $CH run $RUN)"
+          du -sh _site _site/dev 2>/dev/null || true
+      - uses: actions/upload-pages-artifact@v3
+        with: { path: _site, name: 'github-pages-${{ inputs.channel || ''dev'' }}-${{ github.run_id }}-${{ github.run_attempt }}', retention-days: 1 }
+      - id: deploy
+        uses: actions/deploy-pages@v4
+        with: { artifact_name: 'github-pages-${{ inputs.channel || ''dev'' }}-${{ github.run_id }}-${{ github.run_attempt }}' }
