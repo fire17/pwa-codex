@@ -5,8 +5,12 @@ import { chromium, webkit } from 'playwright';
 import fs from 'node:fs';
 import { startMock, mockConfig } from './mock.mjs';
 
+// usage: node smoke.mjs <webkit|chromium> [opfs] [fast]
+// fast = the deploy gate: boot to ready, codex --version, home + chat render, one chat turn against the mock API,
+// no console errors. Everything else (reload persistence, accounts, live stream, tmux, groups A-F) is the full suite.
 const bname = process.argv[2];
-const variant = process.argv[3] || '';
+const FAST = process.argv.slice(3).includes('fast');
+const variant = process.argv.slice(3).find((a) => a !== 'fast') || '';
 const RELAY = 'ws://127.0.0.1:5001/';
 const URL0 = `http://127.0.0.1:8080/?relay=${encodeURIComponent(RELAY)}${variant ? '&disk=' + variant : ''}`;
 const bytes = async () => (await (await fetch('http://127.0.0.1:8080/__bytes')).json());
@@ -22,6 +26,9 @@ const ctx = await browser.newContext({ viewport: { width: 393, height: 852 }, de
 const page = await ctx.newPage();
 page.on('console', (m) => { const t = m.text(); if (/error|fail|\[host\]|boot/i.test(t)) console.log('console:', t.slice(0, 300)); });
 page.on('pageerror', (e) => console.log('pageerror:', String(e).slice(0, 300)));
+const consoleErrors = [];
+page.on('console', (m) => { if (m.type() === 'error') consoleErrors.push(m.text().slice(0, 200)); });
+page.on('pageerror', (e) => consoleErrors.push('pageerror: ' + String(e).slice(0, 200)));
 out.version = browser.version();
 
 async function waitStage(label, ms) {
@@ -55,7 +62,31 @@ try {
   check('cross-origin isolated', await page.evaluate(() => self.crossOriginIsolated));
   await page.screenshot({ path: `first-${bname}.png` });
 
-  if (r1.stage === 'ready') {
+  if (r1.stage === 'ready' && FAST) {
+    // ---- fast gate: home + chat render, one Exec chat turn against the mock Responses API (dummy key) ----
+    await page.evaluate(() => window.pwaCodex.refreshLogin());
+    await page.evaluate(() => window.pwaCodex.home()); await page.waitForTimeout(500);
+    const homeOk = await page.isVisible('#convCard') && await page.isVisible('#limits') && !(await page.isVisible('#welcome'));
+    await page.screenshot({ path: `ui-${bname}-fast-1-home.png` });
+    const cfg = mockConfig(MOCK.url);
+    await page.evaluate((cfg) => window.pwaCodex.sh(`mkdir -p /home/codex1/.chF && cat > /home/codex1/.chF/config.toml <<'EOF_CFG'\n${cfg}\nEOF_CFG\nprintf %s dummy-not-a-real-key-0000 | CODEX_HOME=/home/codex1/.chF codex login --with-api-key >/dev/null 2>&1; ls /home/codex1/.chF`), cfg);
+    await page.evaluate(() => window.pwaCodex.setTestEnv({ CODEX_HOME: '/home/codex1/.chF', OPENAI_API_KEY: 'dummy-not-a-real-key-0000' }));
+    const fid = await page.evaluate(() => { const id = window.pwaCodex.newChat(); window.pwaCodex.setEngine(id, 'exec'); return id; });
+    await page.evaluate((id) => window.pwaCodex.open(id), fid); await page.waitForTimeout(300);
+    const t = Date.now();
+    await page.evaluate((id) => window.pwaCodex.sendMsg(id, 'Say hello'), fid);
+    let itF = [];
+    for (let i = 0; i < 60; i++) { itF = await page.evaluate((id) => window.pwaCodex.items(id), fid); if (itF.some((x) => x.c === 'codex' || x.c === 'error')) break; await page.waitForTimeout(500); }
+    await page.waitForTimeout(300);
+    const chatOk = await page.isVisible('#chat') && await page.isVisible('#input') && (await page.textContent('#chatTitle')).length > 0;
+    const rows = await page.evaluate(() => document.querySelectorAll('#msgs .it').length);
+    await page.screenshot({ path: `ui-${bname}-fast-2-chat.png` });
+    console.log('INFO fast chat:', JSON.stringify({ ms: Date.now() - t, items: itF.slice(-3), rows, mock: MOCK.log.slice(-2) }));
+    check('UI: home and chat render', homeOk && chatOk, JSON.stringify({ homeOk, chatOk }));
+    check('chat: one Exec turn against the mock API shows the reply', itF.some((x) => x.c === 'user' && x.t === 'Say hello') && itF.some((x) => x.c === 'codex' && x.t === 'Hello from the mock') && rows >= 2, `${Date.now() - t} ms ${JSON.stringify(itF.slice(-2))}`);
+    await page.evaluate(() => window.pwaCodex.setTestEnv(null));
+    check('no console errors', consoleErrors.length === 0, JSON.stringify(consoleErrors.slice(0, 5)));
+  } else if (r1.stage === 'ready') {
     // ---- exec 401 through the relay (dummy key; never a real one) ----
     const t = Date.now();
     const ex = await page.evaluate(() => window.pwaCodex.sh(

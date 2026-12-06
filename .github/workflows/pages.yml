@@ -1,7 +1,9 @@
 name: pages
 
-# Build the site, smoke-test it in headless WebKit + Chromium against a local Wisp relay,
-# and deploy to GitHub Pages only when every smoke test is green.
+# FAST GATE: build the site, run the short WebKit smoke subset (boot -> ready, codex --version, home + chat render,
+# one chat turn against a mock API, no console errors) and deploy to GitHub Pages when it is green.
+# The complete smoke suite (both browsers, every group, reload persistence, accounts, live stream, tmux) runs in
+# full.yml on the same push and nightly. It reports loudly but never blocks this deploy.
 on:
   push:
     branches: [main]
@@ -9,169 +11,89 @@ on:
 
 permissions: {}
 
-# A new push queues behind the running run (never cancels it). GitHub keeps one PENDING run per group:
-# a third push replaces the queued one, not the running one. Deploy stays serialized by this group.
-concurrency:
-  group: pwa-codex-pages
-  cancel-in-progress: false
-
-env:
-  # unkernel is younger than the 3-week dependency rule: owner waiver for this app (2026-12-05).
-  UNKERNEL_VERSION: 0.3.0-261202-b033dc7
-  UNKERNEL_INTEGRITY: sha512-j09cYr6iNkv9sNRKbfXKmZx1JFe2E8VY4rOPB8pMw1zOg/vAIl6Mm51CRRfqr+xyhFYkZ8x6CuEvJQmzO9kfaw==
-  FZSTD_VERSION: 0.1.1
-  FZSTD_INTEGRITY: sha512-dkuVSOKKwh3eas5VkJy1AW1vFpet8TA/fGmVA5krThl8YcOVE/8ZIoEA1+U1vEn5ckxxhLirSdY837azmbaNHA==
-  CODEX_URL: https://github.com/openai/codex/releases/download/rust-v0.174.0/codex-aarch64-unknown-linux-musl.zst
-  CODEX_SHA256: e9efa398f0103eeb6146575f2840766e25da9a3fa6a968bd44c7cf6e69daa5c2
-  XTERM_VERSION: 5.5.0
-  XTERM_INTEGRITY: sha512-hqJHYaQb5OptNunnyAnkHyM8aCjZ1MEIDTQu1iIbbTD/xops91NB5yq1ZK/dC2JDbVWtF23zUtl9JE2NqwT87A==
-  XTERM_FIT_VERSION: 0.10.0
-  XTERM_FIT_INTEGRITY: sha512-UFYkDm4HUahf2lnEyHvio51TNGiLK66mqP2JoATy7hRZeXaGMRDr00JiSF7m63vR5WKATF605yEggJKsw0JpMQ==
-  # tmux 3.7c + its dependency closure for Alpine 3.24 aarch64 (APKINDEX), mirrored into the site, sha256-pinned.
-  TMUX_APKS: >-
-    tmux-3.7c-r0.apk:527c59b361be2c5095bc42b02eb6befe6c76ffe2a8fdab4cf28227a9d6a35379
-    libevent-2.1.13-r0.apk:7618eac5177ec3779fc2ed4ad4d533f5dfed2fc0aecf6c6274c9bf795f0e9991
-    libncursesw-6.6_p20260516-r0.apk:51a7aa4b3ec40b144d0801c0544e0a9f62e2a41d04b6067bb5e95786040741c6
-    ncurses-terminfo-base-6.6_p20260516-r0.apk:e0c546b9461bdce206a90bc720cb69aa4628b5a5b8d908c3e5084e00f28f6a9d
-    libssl3-3.5.10-r0.apk:48f49e5943321632c10d331fe6b27e4e5340df1573f5ee3a42fbe37b63311dc4
-    libcrypto3-3.5.10-r0.apk:98038bb712e8e3e9c89e892760c509c4ae2f48a8052d5a5d10973b69c0379ee2
+# No workflow-level concurrency: gates of different pushes run in parallel. Only the deploy job is serialized.
 
 jobs:
-  build:
+  gate:
+    name: gate (build + fast smoke, webkit)
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 15
     permissions: { contents: read }
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with: { node-version: '24.11.0' }
-      - name: Pinned packages (integrity checked)
-        run: |
-          set -euo pipefail
-          mkdir -p dl && cd dl
-          npmget() { curl -fsSL -o "$4" "https://registry.npmjs.org/$1/-/$1-$2.tgz"; got="sha512-$(openssl dgst -sha512 -binary "$4" | base64 -w0)"; [ "$got" = "$3" ] || { echo "integrity mismatch $1@$2: $got"; exit 1; }; }
-          npmget unkernel "$UNKERNEL_VERSION" "$UNKERNEL_INTEGRITY" unkernel.tgz
-          npmget fzstd "$FZSTD_VERSION" "$FZSTD_INTEGRITY" fzstd.tgz
-          curl -fsSL -o xterm.tgz "https://registry.npmjs.org/@xterm/xterm/-/xterm-$XTERM_VERSION.tgz"; [ "sha512-$(openssl dgst -sha512 -binary xterm.tgz | base64 -w0)" = "$XTERM_INTEGRITY" ] || { echo "xterm integrity mismatch"; exit 1; }
-          curl -fsSL -o fit.tgz "https://registry.npmjs.org/@xterm/addon-fit/-/addon-fit-$XTERM_FIT_VERSION.tgz"; [ "sha512-$(openssl dgst -sha512 -binary fit.tgz | base64 -w0)" = "$XTERM_FIT_INTEGRITY" ] || { echo "addon-fit integrity mismatch"; exit 1; }
-          mkdir unkernel fzstd xterm fit && tar -xzf unkernel.tgz -C unkernel && tar -xzf fzstd.tgz -C fzstd && tar -xzf xterm.tgz -C xterm && tar -xzf fit.tgz -C fit
-          mkdir -p ../dl/apk && for e in $TMUX_APKS; do f=${e%%:*}; h=${e##*:}; curl -fsSL -o ../dl/apk/$f "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/$f"; echo "$h  ../dl/apk/$f" | sha256sum -c -; done
-          npm install --no-audit --no-fund --prefix fetch ./unkernel.tgz >/dev/null
-      - name: Alpine 3.24 aarch64 image (fetchDistro checks size + SHA-256)
-        run: |
-          cd dl/fetch && node --input-type=module -e "import {fetchDistro} from 'unkernel'; import fs from 'node:fs'; fs.copyFileSync(await fetchDistro('alpine'), '../alpine.erofs')"
-          sha256sum ../alpine.erofs
-      - name: Official codex aarch64 musl (sha256 checked)
-        run: |
-          set -euo pipefail
-          sudo apt-get -qq update && sudo apt-get -qq install -y zstd librsvg2-bin >/dev/null
-          curl -fsSL -o dl/codex.official.zst "$CODEX_URL"
-          echo "$CODEX_SHA256  dl/codex.official.zst" | sha256sum -c -
-          zstd -d -q dl/codex.official.zst -o dl/codex
-          # Re-pack at level 19 (8 MiB window) so the page's streaming decoder (fzstd) handles it; the raw sha is checked in the guest.
-          zstd -19 -T0 -q dl/codex -o dl/codex.zst
-          ls -l dl/codex dl/codex.zst dl/codex.official.zst
-      - name: Assemble site
-        run: |
-          set -euo pipefail
-          S=_site; B=${GITHUB_SHA::7}
-          mkdir -p $S/unkernel $S/vendor
-          cp index.html app.js sw.js manifest.webmanifest icon.svg logo.svg LICENSE .nojekyll $S/
-          for n in 180 192 512; do rsvg-convert -w $n -h $n icon.svg -o $S/icon-$n.png; done
-          rsvg-convert -w 512 -h 512 icon-maskable.svg -o $S/icon-maskable-512.png
-          cp -r dl/unkernel/package/dist/. $S/unkernel/
-          rm -f $S/unkernel/*.d.mts $S/unkernel/_chunks/*.d.mts $S/unkernel/cli.mjs $S/unkernel/node.mjs
-          cp dl/unkernel/package/LICENSE $S/unkernel/LICENSE.txt; cp dl/unkernel/package/THIRD-PARTY.md $S/unkernel/THIRD-PARTY.md
-          cp dl/fzstd/package/esm/index.mjs $S/vendor/fzstd.mjs; cp dl/fzstd/package/LICENSE $S/vendor/fzstd-LICENSE.txt 2>/dev/null || true
-          cp dl/alpine.erofs dl/codex.zst $S/
-          mkdir -p $S/apk && cp dl/apk/*.apk $S/apk/
-          cp dl/xterm/package/lib/xterm.js $S/vendor/xterm.js; cp dl/xterm/package/css/xterm.css $S/vendor/xterm.css; cp dl/fit/package/lib/addon-fit.js $S/vendor/addon-fit.js; cp dl/xterm/package/LICENSE $S/vendor/xterm-LICENSE.txt
-          apks=$(for e in $TMUX_APKS; do printf '{"file":"%s","sha256":"%s"},' "${e%%:*}" "${e##*:}"; done | sed 's/,$//')
-          raw=$(sha256sum dl/codex | cut -d' ' -f1)
-          n=$(( $(stat -c %s dl/codex) / 65536 )); offs="0 $((n/7)) $((2*n/7)) $((3*n/7)) $((4*n/7)) $((5*n/7)) $((6*n/7)) $((n-1))"
-          samp=$(for o in $offs; do dd if=dl/codex bs=65536 skip=$o count=1 2>/dev/null; done | sha256sum | cut -d' ' -f1)
-          offj=$(echo $offs | sed 's/ /,/g')
-          printf '{"build":"%s","codexVersion":"0.174.0","codexRawSha256":"%s","codexRawBytes":%s,"codexZstBytes":%s,"codexSampleOffsets":[%s],"codexSampleSha256":"%s","unkernel":"%s","tmuxApks":[%s]}\n' \
-            "$B" "$raw" "$(stat -c %s dl/codex)" "$(stat -c %s dl/codex.zst)" "$offj" "$samp" "$UNKERNEL_VERSION" "$apks" > $S/build.json
-          sed -i "s/__BUILD__/$B/g" $S/index.html $S/app.js $S/sw.js
-          if grep -rl __BUILD__ $S; then echo "::error::__BUILD__ left"; exit 1; fi
-          cat $S/build.json; (cd $S && find . -type f -printf '%s\t%p\n' | sort -k2 && du -sh .)
-      - uses: actions/upload-pages-artifact@v3
-        with: { path: _site }
-
-  smoke:
-    needs: build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    permissions: { contents: read }
-    strategy:
-      fail-fast: false
-      matrix: { browser: [webkit, chromium] }
-    name: smoke (${{ matrix.browser }})
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with: { node-version: '24.11.0' }
-      - uses: actions/download-artifact@v4
-        with: { name: github-pages, path: art }
-      - name: Unpack site
-        run: mkdir -p _site && tar -xf art/artifact.tar -C _site && ls _site
-      - name: Test deps
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: pw-webkit-${{ hashFiles('tests/package.json') }}
+      - name: Test deps (in the background, while the site builds)
         working-directory: tests
         run: |
-          npm install --no-audit --no-fund --before=2026-11-14 >/dev/null
-          npx playwright install --with-deps ${{ matrix.browser }} >/dev/null
-      - name: Smoke (boot, codex --version, exec 401 via local Wisp relay, live stream vs a mock API, reload from cache)
+          echo 'DPkg::Lock::Timeout "300";' | sudo tee /etc/apt/apt.conf.d/99lock-timeout >/dev/null
+          nohup bash -c 'npm install --no-audit --no-fund --before=2026-11-14 >/dev/null && for i in 1 2 3; do npx playwright install --with-deps webkit && exit 0; sleep 10; done; exit 1; ' > deps.log 2>&1 &
+          echo $! > deps.pid
+      - uses: ./.github/actions/build-site
+      - uses: actions/upload-pages-artifact@v3
+        with: { path: _site }
+      - name: Wait for test deps
+        working-directory: tests
+        run: |
+          pid=$(cat deps.pid)
+          while kill -0 "$pid" 2>/dev/null; do sleep 1; done
+          tail -5 deps.log
+          npx playwright --version && [ -d node_modules/@mercuryworkshop/wisp-js ] && ls ~/.cache/ms-playwright | grep -q webkit
+      - name: Fast smoke (boot, codex --version, home + chat render, one chat turn, no console errors)
         working-directory: tests
         run: |
           set -o pipefail
           nohup node serve.mjs ../_site > serve.log 2>&1 &
           nohup npx wisp-js-server -H 127.0.0.1 -P 5001 -L WARN -O '{"allow_private_ips":true}' > wisp.log 2>&1 &   # private IPs: the CI-only mock Responses API on the runner's LAN address
-          sleep 3
-          rc=0
-          node smoke.mjs ${{ matrix.browser }} 2>&1 | tee smoke.log || rc=$?
-          exit $rc
-      # DIAGNOSTIC ONLY: WebKit with the OPFS data disk forced. WebKit is known to drop OPFS writes across a reload
-      # (run 47554212377), which is why the app uses IndexedDB there. Expected to lose data; it never gates deploy.
-      - name: "DIAGNOSTIC (OPFS, expected to lose data; non-blocking)"
-        if: always() && matrix.browser == 'webkit'
-        continue-on-error: true
-        working-directory: tests
-        run: |
-          echo '::notice title=DIAGNOSTIC OPFS::forced-OPFS WebKit variant; WebKit drops OPFS writes on reload, so reload checks are expected to FAIL here. Not a gate.'
-          node smoke.mjs webkit opfs 2>&1 | sed -u 's/^\(PASS\|FAIL\|RESULT\)/[DIAGNOSTIC-OPFS] \1/' | tee smoke-opfs.log || true
+          for i in $(seq 1 40); do curl -sf -o /dev/null http://127.0.0.1:8080/ && (echo > /dev/tcp/127.0.0.1/5001) 2>/dev/null && break; sleep 0.5; done   # site + relay up
+          node smoke.mjs webkit fast 2>&1 | tee smoke.log
       - name: Summary
         if: always()
         working-directory: tests
         run: |
-          { echo "## ${{ matrix.browser }} (gate: decides deploy)"; echo '```'; grep -hE '^(RESULT|FIRST|REPEAT|PASS|FAIL|INFO)' smoke.log || true; echo '```'
-            if [ -f smoke-opfs.log ]; then echo "## DIAGNOSTIC (OPFS, expected to lose data; never gates deploy)"; echo '```'; grep -hE '^\[DIAGNOSTIC-OPFS\] (RESULT|FAIL)' smoke-opfs.log || true; echo '```'; fi; } >> "$GITHUB_STEP_SUMMARY"
+          { echo "## webkit fast gate (decides deploy)"; echo '```'; grep -hE '^(RESULT|FIRST|PASS|FAIL|INFO)' smoke.log 2>/dev/null || echo "no smoke.log"; echo '```'
+            echo "Full suite (both browsers, all groups): see the **full** workflow for this commit. It never blocks deploy."; } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
-          name: screens-${{ matrix.browser }}
-          path: tests/ui-*.png
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: always()
-        with:
-          name: smoke-${{ matrix.browser }}
+          name: smoke-fast-webkit
           path: |
             tests/smoke.log
-            tests/smoke-opfs.log
             tests/smoke-*.json
             tests/*.png
             tests/serve.log
+            tests/deps.log
 
   deploy:
-    needs: smoke
+    needs: gate
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    # Deploys are serialized (never two at once). A newer push's deploy waits for the running one.
+    concurrency:
+      group: pwa-codex-pages-deploy
+      cancel-in-progress: false
     permissions:
+      contents: read
       pages: write
       id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
+      # Gates run in parallel, so an older commit's gate can finish after a newer one: never deploy over a newer main.
+      - name: Still the newest main?
+        id: fresh
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          head=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" -q .sha)
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$head" != "$GITHUB_SHA" ]; then
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=deploy skipped::${GITHUB_SHA::7} is not the head of main (${head::7}); that newer run deploys."
+          else echo "ok=true" >> "$GITHUB_OUTPUT"; fi
       - id: deploy
+        if: steps.fresh.outputs.ok == 'true'
         uses: actions/deploy-pages@v4

@@ -1,0 +1,91 @@
+name: full
+
+# FULL SMOKE SUITE (non-blocking): every group in tests/smoke.mjs, WebKit + Chromium, reload persistence, accounts
+# isolation, live stream, terminal/tmux, plus the forced-OPFS WebKit diagnostic. Runs on every push to main and
+# nightly. It never gates deploy (pages.yml does that with the fast WebKit gate), but a failure turns this workflow
+# red with a FULL SUITE FAILED summary and error annotations.
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 2 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+# No concurrency group: full runs of different pushes run in parallel and never wait on deploys.
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions: { contents: read }
+    strategy:
+      fail-fast: false
+      matrix: { browser: [webkit, chromium] }
+    name: full smoke (${{ matrix.browser }})
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: { node-version: '24.11.0' }
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: pw-${{ matrix.browser }}-${{ hashFiles('tests/package.json') }}
+      - name: Test deps (in the background, while the site builds)
+        working-directory: tests
+        run: |
+          echo 'DPkg::Lock::Timeout "300";' | sudo tee /etc/apt/apt.conf.d/99lock-timeout >/dev/null
+          nohup bash -c 'npm install --no-audit --no-fund --before=2026-11-14 >/dev/null && for i in 1 2 3; do npx playwright install --with-deps ${{ matrix.browser }} && exit 0; sleep 10; done; exit 1; ' > deps.log 2>&1 &
+          echo $! > deps.pid
+      - uses: ./.github/actions/build-site
+      - name: Wait for test deps
+        working-directory: tests
+        run: |
+          pid=$(cat deps.pid)
+          while kill -0 "$pid" 2>/dev/null; do sleep 1; done
+          tail -5 deps.log
+          npx playwright --version && [ -d node_modules/@mercuryworkshop/wisp-js ] && ls ~/.cache/ms-playwright | grep -q ${{ matrix.browser }}
+      - name: Full smoke (boot, codex --version, exec 401 via local Wisp relay, live stream vs a mock API, tmux, accounts, reload from cache)
+        working-directory: tests
+        run: |
+          set -o pipefail
+          nohup node serve.mjs ../_site > serve.log 2>&1 &
+          nohup npx wisp-js-server -H 127.0.0.1 -P 5001 -L WARN -O '{"allow_private_ips":true}' > wisp.log 2>&1 &   # private IPs: the CI-only mock Responses API on the runner's LAN address
+          for i in $(seq 1 40); do curl -sf -o /dev/null http://127.0.0.1:8080/ && (echo > /dev/tcp/127.0.0.1/5001) 2>/dev/null && break; sleep 0.5; done   # site + relay up
+          node smoke.mjs ${{ matrix.browser }} 2>&1 | tee smoke.log
+      # DIAGNOSTIC ONLY: WebKit with the OPFS data disk forced. WebKit is known to drop OPFS writes across a reload
+      # (run 47554212377), which is why the app uses IndexedDB there. Expected to lose data; never gates anything.
+      - name: "DIAGNOSTIC (OPFS, expected to lose data; non-blocking)"
+        if: always() && matrix.browser == 'webkit'
+        continue-on-error: true
+        working-directory: tests
+        run: |
+          echo '::notice title=DIAGNOSTIC OPFS::forced-OPFS WebKit variant; WebKit drops OPFS writes on reload, so reload checks are expected to FAIL here. Not a gate.'
+          node smoke.mjs webkit opfs 2>&1 | sed -u 's/^\(PASS\|FAIL\|RESULT\)/[DIAGNOSTIC-OPFS] \1/' | tee smoke-opfs.log || true
+      - name: Summary
+        if: always()
+        working-directory: tests
+        run: |
+          res=$(grep -hE '^RESULT' smoke.log 2>/dev/null | tail -1); fails=$(grep -hE '^FAIL' smoke.log 2>/dev/null)
+          { if [ -n "$fails" ] || ! echo "$res" | grep -q ' PASS$'; then echo "# ❌ FULL SUITE FAILED (${{ matrix.browser }})"; echo; echo "Deploy was NOT blocked (the fast gate in pages.yml decides deploy), but this commit has failing checks:"; echo '```'; echo "${fails:-$res}"; [ -n "$res" ] || echo "no RESULT line: the suite did not finish"; echo '```'
+              else echo "# ✅ full suite green (${{ matrix.browser }})"; fi
+            echo "## ${{ matrix.browser }} (full suite)"; echo '```'; grep -hE '^(RESULT|FIRST|REPEAT|PASS|FAIL|INFO)' smoke.log || true; echo '```'
+            if [ -f smoke-opfs.log ]; then echo "## DIAGNOSTIC (OPFS, expected to lose data; never gates anything)"; echo '```'; grep -hE '^\[DIAGNOSTIC-OPFS\] (RESULT|FAIL)' smoke-opfs.log || true; echo '```'; fi; } >> "$GITHUB_STEP_SUMMARY"
+          echo "$fails" | while read -r l; do [ -n "$l" ] && echo "::error title=FULL SUITE ${{ matrix.browser }}::$l"; done; true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: screens-${{ matrix.browser }}
+          path: tests/ui-*.png
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: smoke-${{ matrix.browser }}
+          path: |
+            tests/smoke.log
+            tests/smoke-opfs.log
+            tests/smoke-*.json
+            tests/*.png
+            tests/serve.log
+            tests/deps.log

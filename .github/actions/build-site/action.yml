@@ -1,0 +1,95 @@
+name: build-site
+description: >-
+  Fetch the pinned inputs (cached between runs; every pinned hash is re-checked on every run, cache hit or not;
+  the Alpine image is fetched fresh each run by unkernel's fetchDistro, which checks size + SHA-256) and
+  assemble the site into _site. Shared by pages.yml (fast gate + deploy) and full.yml (full suite).
+runs:
+  using: composite
+  steps:
+    - name: Pins
+      shell: bash
+      run: grep -E '^[A-Z_]+=' "$GITHUB_ACTION_PATH/pins.env" >> "$GITHUB_ENV"
+    - name: Restore pinned downloads
+      id: cache
+      uses: actions/cache/restore@v4
+      with:
+        path: |
+          dl
+          !dl/codex
+          !dl/alpine.erofs
+          !dl/fetch
+        key: pwa-site-dl-v1-${{ hashFiles('.github/actions/build-site/pins.env', 'icon.svg', 'icon-maskable.svg') }}
+    - name: Fetch + verify pinned inputs (downloads only what the cache lacks)
+      shell: bash
+      run: |
+        set -euo pipefail
+        need=""
+        command -v zstd >/dev/null || need="$need zstd"
+        { [ -s dl/icons/icon-512.png ] && [ -s dl/icons/icon-maskable-512.png ]; } || need="$need librsvg2-bin"
+        if [ -n "$need" ]; then
+          for i in 1 2 3 4 5; do   # the gate installs Playwright's deps in parallel: wait out apt locks
+            sudo apt-get -o DPkg::Lock::Timeout=300 -qq update && sudo apt-get -o DPkg::Lock::Timeout=300 -qq install -y $need >/dev/null && break
+            [ $i = 5 ] && exit 1; sleep 10
+          done
+        fi
+        mkdir -p dl/apk dl/icons && cd dl
+        get() { [ -s "$2" ] || curl -fsSL --retry 3 -o "$2" "$1"; }
+        sri() { got="sha512-$(openssl dgst -sha512 -binary "$1" | base64 -w0)"; [ "$got" = "$2" ] || { echo "::error::integrity mismatch $1: $got"; exit 1; }; }
+        get "https://registry.npmjs.org/unkernel/-/unkernel-$UNKERNEL_VERSION.tgz" unkernel.tgz; sri unkernel.tgz "$UNKERNEL_INTEGRITY"
+        get "https://registry.npmjs.org/fzstd/-/fzstd-$FZSTD_VERSION.tgz" fzstd.tgz; sri fzstd.tgz "$FZSTD_INTEGRITY"
+        get "https://registry.npmjs.org/@xterm/xterm/-/xterm-$XTERM_VERSION.tgz" xterm.tgz; sri xterm.tgz "$XTERM_INTEGRITY"
+        get "https://registry.npmjs.org/@xterm/addon-fit/-/addon-fit-$XTERM_FIT_VERSION.tgz" fit.tgz; sri fit.tgz "$XTERM_FIT_INTEGRITY"
+        for p in unkernel fzstd xterm fit; do mkdir -p "$p" && tar -xzf "$p.tgz" -C "$p"; done
+        for e in $TMUX_APKS; do f=${e%%:*}; h=${e##*:}; get "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/$f" "apk/$f"; echo "$h  apk/$f" | sha256sum -c -; done
+        # Alpine 3.24 aarch64 image: fetched every run (not cached); fetchDistro checks size + SHA-256
+        npm install --no-audit --no-fund --prefix fetch ./unkernel.tgz >/dev/null
+        (cd fetch && node --input-type=module -e "import {fetchDistro} from 'unkernel'; import fs from 'node:fs'; fs.copyFileSync(await fetchDistro('alpine'), '../alpine.erofs')")
+        sha256sum alpine.erofs
+        # Official codex aarch64 musl (sha256 checked), re-packed at level 19 (8 MiB window) for the page's
+        # streaming decoder (fzstd). The cached re-pack is reused only when it decodes to the official bytes.
+        get "$CODEX_URL" codex.official.zst
+        echo "$CODEX_SHA256  codex.official.zst" | sha256sum -c -
+        zstd -d -q -f codex.official.zst -o codex
+        raw=$(sha256sum codex | cut -d' ' -f1)
+        if [ ! -s codex.zst ] || [ "$(zstd -dc codex.zst | sha256sum | cut -d' ' -f1)" != "$raw" ]; then
+          echo "re-packing codex at level 19"; zstd -19 -T0 -q -f codex -o codex.zst
+        fi
+        for n in 180 192 512; do [ -s icons/icon-$n.png ] || rsvg-convert -w $n -h $n ../icon.svg -o icons/icon-$n.png; done
+        [ -s icons/icon-maskable-512.png ] || rsvg-convert -w 512 -h 512 ../icon-maskable.svg -o icons/icon-maskable-512.png
+        ls -l codex codex.zst codex.official.zst icons
+    - name: Save pinned downloads
+      if: steps.cache.outputs.cache-hit != 'true'
+      continue-on-error: true
+      uses: actions/cache/save@v4
+      with:
+        path: |
+          dl
+          !dl/codex
+          !dl/alpine.erofs
+          !dl/fetch
+        key: ${{ steps.cache.outputs.cache-primary-key }}
+    - name: Assemble site
+      shell: bash
+      run: |
+        set -euo pipefail
+        S=_site; B=${GITHUB_SHA::7}
+        mkdir -p $S/unkernel $S/vendor
+        cp index.html app.js sw.js manifest.webmanifest icon.svg logo.svg LICENSE .nojekyll $S/
+        cp dl/icons/icon-180.png dl/icons/icon-192.png dl/icons/icon-512.png dl/icons/icon-maskable-512.png $S/
+        cp -r dl/unkernel/package/dist/. $S/unkernel/
+        rm -f $S/unkernel/*.d.mts $S/unkernel/_chunks/*.d.mts $S/unkernel/cli.mjs $S/unkernel/node.mjs
+        cp dl/unkernel/package/LICENSE $S/unkernel/LICENSE.txt; cp dl/unkernel/package/THIRD-PARTY.md $S/unkernel/THIRD-PARTY.md
+        cp dl/fzstd/package/esm/index.mjs $S/vendor/fzstd.mjs; cp dl/fzstd/package/LICENSE $S/vendor/fzstd-LICENSE.txt 2>/dev/null || true
+        cp dl/alpine.erofs dl/codex.zst $S/
+        mkdir -p $S/apk && for e in $TMUX_APKS; do cp "dl/apk/${e%%:*}" $S/apk/; done
+        cp dl/xterm/package/lib/xterm.js $S/vendor/xterm.js; cp dl/xterm/package/css/xterm.css $S/vendor/xterm.css; cp dl/fit/package/lib/addon-fit.js $S/vendor/addon-fit.js; cp dl/xterm/package/LICENSE $S/vendor/xterm-LICENSE.txt
+        apks=$(for e in $TMUX_APKS; do printf '{"file":"%s","sha256":"%s"},' "${e%%:*}" "${e##*:}"; done | sed 's/,$//')
+        raw=$(sha256sum dl/codex | cut -d' ' -f1)
+        n=$(( $(stat -c %s dl/codex) / 65536 )); offs="0 $((n/7)) $((2*n/7)) $((3*n/7)) $((4*n/7)) $((5*n/7)) $((6*n/7)) $((n-1))"
+        samp=$(for o in $offs; do dd if=dl/codex bs=65536 skip=$o count=1 2>/dev/null; done | sha256sum | cut -d' ' -f1)
+        offj=$(echo $offs | sed 's/ /,/g')
+        printf '{"build":"%s","codexVersion":"0.174.0","codexRawSha256":"%s","codexRawBytes":%s,"codexZstBytes":%s,"codexSampleOffsets":[%s],"codexSampleSha256":"%s","unkernel":"%s","tmuxApks":[%s]}\n' \
+          "$B" "$raw" "$(stat -c %s dl/codex)" "$(stat -c %s dl/codex.zst)" "$offj" "$samp" "$UNKERNEL_VERSION" "$apks" > $S/build.json
+        sed -i "s/__BUILD__/$B/g" $S/index.html $S/app.js $S/sw.js
+        if grep -rl __BUILD__ $S; then echo "::error::__BUILD__ left"; exit 1; fi
+        cat $S/build.json; (cd $S && find . -type f -printf '%s\t%p\n' | sort -k2 && du -sh .)
