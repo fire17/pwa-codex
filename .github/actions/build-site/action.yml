@@ -8,7 +8,10 @@ runs:
   steps:
     - name: Pins
       shell: bash
-      run: grep -E '^[A-Z_]+=' "$GITHUB_ACTION_PATH/pins.env" >> "$GITHUB_ENV"
+      run: |
+        f="$GITHUB_ACTION_PATH/pins.env"
+        [ "$(grep -cE '^[A-Z0-9_]+=' "$f")" = "$(grep -cvE '^\s*(#|$)' "$f")" ] || { echo "::error::pins.env has a line the loader cannot read"; exit 1; }
+        grep -E '^[A-Z0-9_]+=' "$f" >> "$GITHUB_ENV"
     - name: Restore pinned downloads
       id: cache
       uses: actions/cache/restore@v4
