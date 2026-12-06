@@ -619,7 +619,7 @@ try {
     check('repeat load reaches ready', r2.stage === 'ready', r2.stage);
     const post = await page.evaluate(() => window.pwaCodex.sh('ls -la /usr/local/lib/ 2>&1; mount | grep -E " / |/data"', { user: 'root' }).then((r) => r.stdout).catch((e) => String(e)));
     console.log('after reload:', JSON.stringify(post));
-    check('repeat load does not download codex from the network', !(b2.files || {})['codex.zst'], `codex source=${r2.src} disk=${r2.diag && r2.diag.disk}`);
+    check('repeat load does not download codex from the network', !Object.keys(b2.files || {}).some((f) => f === 'codex.zst' || /^blobs\/.*\.zst$/.test(f)), `codex source=${r2.src} disk=${r2.diag && r2.diag.disk}`);
     const marker2 = (await page.evaluate(() => window.pwaCodex.sh('cat ~/.codex/pwa-persist-test 2>&1'))).stdout.trim();
     check('CODEX_HOME survives reload (data disk)', marker1 && marker1 === marker2, `${marker1} -> ${marker2}`);
     const v2 = await page.evaluate(() => window.pwaCodex.sh('codex --version'));

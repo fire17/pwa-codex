@@ -99,7 +99,10 @@ runs:
         rm -f $S/unkernel/*.d.mts $S/unkernel/_chunks/*.d.mts $S/unkernel/cli.mjs $S/unkernel/node.mjs
         cp dl/unkernel/package/LICENSE $S/unkernel/LICENSE.txt; cp dl/unkernel/package/THIRD-PARTY.md $S/unkernel/THIRD-PARTY.md
         cp dl/fzstd/package/esm/index.mjs $S/vendor/fzstd.mjs; cp dl/fzstd/package/LICENSE $S/vendor/fzstd-LICENSE.txt 2>/dev/null || true
-        cp dl/alpine.erofs dl/codex.zst $S/; cp dl/host.zst $S/codex-code-mode-host.zst
+        # big blobs are content-addressed by their raw sha256 under blobs/, shared by every channel at /pwa-codex/blobs/
+        # (publish.yml merges a dev tree's blobs/ into the top-level one); build.json's blobBase says where they are.
+        mkdir -p $S/blobs; cp dl/alpine.erofs $S/
+        cp dl/codex.zst "$S/blobs/$(sha256sum dl/codex | cut -d' ' -f1).zst"; cp dl/host.zst "$S/blobs/$(sha256sum dl/host | cut -d' ' -f1).zst"
         mkdir -p $S/apk && for e in $TMUX_APKS; do cp "dl/apk/${e%%:*}" $S/apk/; done
         cp dl/xterm/package/lib/xterm.js $S/vendor/xterm.js; cp dl/xterm/package/css/xterm.css $S/vendor/xterm.css; cp dl/fit/package/lib/addon-fit.js $S/vendor/addon-fit.js; cp dl/xterm/package/LICENSE $S/vendor/xterm-LICENSE.txt
         apks=$(for e in $TMUX_APKS; do printf '{"file":"%s","sha256":"%s"},' "${e%%:*}" "${e##*:}"; done | sed 's/,$//')
@@ -110,7 +113,7 @@ runs:
         hraw=$(sha256sum dl/host | cut -d' ' -f1); hn=$(( $(stat -c %s dl/host) / 65536 )); hoffs="0 $((hn/3)) $((2*hn/3)) $((hn-1))"
         hsamp=$(for o in $hoffs; do dd if=dl/host bs=65536 skip=$o count=1 2>/dev/null; done | sha256sum | cut -d' ' -f1)
         host=$(printf '"hostRawSha256":"%s","hostRawBytes":%s,"hostZstBytes":%s,"hostSampleOffsets":[%s],"hostSampleSha256":"%s",' "$hraw" "$(stat -c %s dl/host)" "$(stat -c %s dl/host.zst)" "$(echo $hoffs | sed 's/ /,/g')" "$hsamp")
-        printf '{"build":"%s","channel":"'"$CH"'","codexVersion":"0.174.0","codexRawSha256":"%s","codexRawBytes":%s,"codexZstBytes":%s,"codexSampleOffsets":[%s],"codexSampleSha256":"%s",'"$host"'"unkernel":"%s","tmuxApks":[%s]}\n' \
+        printf '{"build":"%s","channel":"'"$CH"'","blobBase":"'"$( [ "$CH" = main ] && echo blobs/ || echo ../blobs/ )"'","codexVersion":"0.174.0","codexRawSha256":"%s","codexRawBytes":%s,"codexZstBytes":%s,"codexSampleOffsets":[%s],"codexSampleSha256":"%s",'"$host"'"unkernel":"%s","tmuxApks":[%s]}\n' \
           "$B" "$raw" "$(stat -c %s dl/codex)" "$(stat -c %s dl/codex.zst)" "$offj" "$samp" "$UNKERNEL_VERSION" "$apks" > $S/build.json
         [[ "$CH" =~ ^[a-z]+$ ]] || { echo "::error::bad channel '$CH'"; exit 1; }
         sed -i "s/__BUILD__/$B/g; s/__CHANNEL__/$CH/g" $S/index.html $S/app.js $S/sw.js

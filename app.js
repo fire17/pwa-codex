@@ -323,6 +323,8 @@ async function shT(cmd, ms, o = {}) {
 // The marker is written last, after sync and a re-read of the binary's hash.
 // Installed = right size + sampled-block hash (catches a file whose size survived but whose data did not)
 // + marker + runs --version. Each check is time-boxed; a timeout is retried once.
+// Big blobs: content-addressed (raw sha256) under build.json's blobBase, shared by all channels; builds before it had codex.zst here.
+function blobUrl(sha, kind) { return B.blobBase ? B.blobBase + sha + '.zst?k=' + kind : (kind === 'codex' ? 'codex.zst?sha=' : 'codex-code-mode-host.zst?sha=') + sha; }
 async function codexCheck() {
   const off = (B.codexSampleOffsets || []).join(' ');
   const cmd = `f=/usr/local/bin/codex; [ -x $f ] || { echo MISSING; exit 3; }; ` +
@@ -348,14 +350,14 @@ async function ensureCodex() {
   step('codex', 'run', WHY[c.why] || WHY.BROKEN);
   await sh('rm -f /usr/local/lib/codex.sha256 /usr/local/bin/codex.part', { user: 'root' }).catch(() => {});
   S.codexSource = 'download';
-  try { const kc = await caches.open('pwacodex-blobs' + NS); if (await kc.match(new URL('codex.zst?sha=' + want, location.href).href)) S.codexSource = 'cache'; } catch {}
+  try { const kc = await caches.open('pwacodex-blobs' + NS); if (await kc.match(new URL(blobUrl(want, 'codex'), location.href).href)) S.codexSource = 'cache'; } catch {}
   const verb = S.codexSource === 'cache' ? 'installing' : 'downloading';
   const t0 = performance.now();
   const total = B.codexZstBytes || 0;
   const sub = await S.vm.spawn('sh', ['-c', 'mkdir -p /usr/local/lib && cat > /usr/local/bin/codex.part'], { pty: false, user: 'root' });
   sub.stdout.cancel(); sub.stderr.cancel();
   const w = sub.stdin.getWriter();
-  const res = await fetch('codex.zst?sha=' + want);
+  const res = await fetch(blobUrl(want, 'codex'));
   if (!res.ok) throw new Error('codex.zst ' + res.status);
   const reader = res.body.getReader();
   let got = 0, out = [];
@@ -398,7 +400,7 @@ async function ensureHost() {
   const sub = await S.vm.spawn('sh', ['-c', `mkdir -p /usr/local/lib && cat > ${HOST}.part`], { pty: false, user: 'root' });
   sub.stdout.cancel(); sub.stderr.cancel();
   const w = sub.stdin.getWriter();
-  const res = await fetch('codex-code-mode-host.zst?sha=' + want);
+  const res = await fetch(blobUrl(want, 'host'));
   if (!res.ok) throw new Error('codex-code-mode-host.zst ' + res.status);
   const reader = res.body.getReader(); let out = [];
   const dec = new Decompress((chunk) => out.push(chunk));

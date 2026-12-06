@@ -50,13 +50,17 @@ async function handle(req) {
     try { const r = await fetch(req); const c = await caches.open(CACHE); c.put(req, r.clone()); return isolate(r); }
     catch { return isolate((await caches.match(req)) || (await caches.match('index.html'))); }
   }
-  const blob = /\/(codex|codex-code-mode-host)\.zst$/.exec(url.pathname);
-  if (blob) {   // codex.zst and codex-code-mode-host.zst: kept across deploys, one copy of each (keyed by sha in the query)
+  // big blobs (codex, code-mode host): blobs/<sha256>.zst?k=<kind> (older builds: codex.zst?sha=...). Kept across
+  // deploys, one copy per kind: a new version replaces the old one.
+  const kind = /\/blobs\/[0-9a-f]{64}\.zst$/.test(url.pathname) ? url.searchParams.get('k') : (/\/(codex|codex-code-mode-host)\.zst$/.exec(url.pathname) || [])[1];
+  if (kind) {
     const kc = await caches.open(KEEP);
     const hit = await kc.match(req, { ignoreSearch: false });
     if (hit) return isolate(hit);
     const r = await fetch(req);
-    if (r.ok && r.status === 200) { const old = (await kc.keys()).filter((k) => new URL(k.url).pathname.endsWith('/' + blob[1] + '.zst')); await Promise.all(old.map((k) => kc.delete(k))); kc.put(req, r.clone()).catch(() => {}); }
+    const kindOf = (u) => { const x = new URL(u); return /\/blobs\//.test(x.pathname) ? x.searchParams.get('k') : ((/\/(codex|codex-code-mode-host)\.zst$/.exec(x.pathname) || [])[1] === 'codex' ? 'codex' : 'host'); };
+    const want = kind === 'codex-code-mode-host' ? 'host' : kind;
+    if (r.ok && r.status === 200) { const old = (await kc.keys()).filter((k) => kindOf(k.url) === want); await Promise.all(old.map((k) => kc.delete(k))); kc.put(req, r.clone()).catch(() => {}); }
     return isolate(r);
   }
   if (req.headers.has('range') && /\.erofs$/.test(url.pathname)) return isolate(await rangeFromCache(req, url));
