@@ -23,6 +23,7 @@ runs:
         path: |
           dl
           !dl/codex
+          !dl/host
           !dl/alpine.erofs
           !dl/fetch
         key: pwa-site-dl-v1-${{ hashFiles('.github/actions/build-site/pins.env', 'icon.svg', 'icon-maskable.svg') }}
@@ -61,9 +62,18 @@ runs:
         if [ ! -s codex.zst ] || [ "$(zstd -dc codex.zst | sha256sum | cut -d' ' -f1)" != "$raw" ]; then
           echo "re-packing codex at level 19"; zstd -19 -T0 -q -f codex -o codex.zst
         fi
+        # Official codex-code-mode-host aarch64 musl (tar.gz, sha256 checked); codex runs it from the directory of its own
+        # executable (install-context code_mode_host_program), so the page installs it next to /usr/local/bin/codex.
+        get "$CODEX_HOST_URL" host.official.tar.gz
+        echo "$CODEX_HOST_SHA256  host.official.tar.gz" | sha256sum -c -
+        rm -rf host-x && mkdir host-x && tar -xzf host.official.tar.gz -C host-x
+        hb=$(find host-x -type f -name 'codex-code-mode-host*' | head -1); [ -n "$hb" ] || { echo "::error::no codex-code-mode-host in the tarball"; find host-x; exit 1; }
+        cp "$hb" host && rm -rf host-x && file host 2>/dev/null || true
+        hraw=$(sha256sum host | cut -d' ' -f1)
+        if [ ! -s host.zst ] || [ "$(zstd -dc host.zst | sha256sum | cut -d' ' -f1)" != "$hraw" ]; then zstd -19 -T0 -q -f host -o host.zst; fi
         for n in 180 192 512; do [ -s icons/icon-$n.png ] || rsvg-convert -w $n -h $n ../icon.svg -o icons/icon-$n.png; done
         [ -s icons/icon-maskable-512.png ] || rsvg-convert -w 512 -h 512 ../icon-maskable.svg -o icons/icon-maskable-512.png
-        ls -l codex codex.zst codex.official.zst icons
+        ls -l codex codex.zst codex.official.zst host host.zst host.official.tar.gz icons
     - name: Save pinned downloads
       if: steps.cache.outputs.cache-hit != 'true'
       continue-on-error: true
@@ -72,6 +82,7 @@ runs:
         path: |
           dl
           !dl/codex
+          !dl/host
           !dl/alpine.erofs
           !dl/fetch
         key: ${{ steps.cache.outputs.cache-primary-key }}
@@ -88,7 +99,7 @@ runs:
         rm -f $S/unkernel/*.d.mts $S/unkernel/_chunks/*.d.mts $S/unkernel/cli.mjs $S/unkernel/node.mjs
         cp dl/unkernel/package/LICENSE $S/unkernel/LICENSE.txt; cp dl/unkernel/package/THIRD-PARTY.md $S/unkernel/THIRD-PARTY.md
         cp dl/fzstd/package/esm/index.mjs $S/vendor/fzstd.mjs; cp dl/fzstd/package/LICENSE $S/vendor/fzstd-LICENSE.txt 2>/dev/null || true
-        cp dl/alpine.erofs dl/codex.zst $S/
+        cp dl/alpine.erofs dl/codex.zst $S/; cp dl/host.zst $S/codex-code-mode-host.zst
         mkdir -p $S/apk && for e in $TMUX_APKS; do cp "dl/apk/${e%%:*}" $S/apk/; done
         cp dl/xterm/package/lib/xterm.js $S/vendor/xterm.js; cp dl/xterm/package/css/xterm.css $S/vendor/xterm.css; cp dl/fit/package/lib/addon-fit.js $S/vendor/addon-fit.js; cp dl/xterm/package/LICENSE $S/vendor/xterm-LICENSE.txt
         apks=$(for e in $TMUX_APKS; do printf '{"file":"%s","sha256":"%s"},' "${e%%:*}" "${e##*:}"; done | sed 's/,$//')
@@ -96,7 +107,10 @@ runs:
         n=$(( $(stat -c %s dl/codex) / 65536 )); offs="0 $((n/7)) $((2*n/7)) $((3*n/7)) $((4*n/7)) $((5*n/7)) $((6*n/7)) $((n-1))"
         samp=$(for o in $offs; do dd if=dl/codex bs=65536 skip=$o count=1 2>/dev/null; done | sha256sum | cut -d' ' -f1)
         offj=$(echo $offs | sed 's/ /,/g')
-        printf '{"build":"%s","channel":"'"$CH"'","codexVersion":"0.174.0","codexRawSha256":"%s","codexRawBytes":%s,"codexZstBytes":%s,"codexSampleOffsets":[%s],"codexSampleSha256":"%s","unkernel":"%s","tmuxApks":[%s]}\n' \
+        hraw=$(sha256sum dl/host | cut -d' ' -f1); hn=$(( $(stat -c %s dl/host) / 65536 )); hoffs="0 $((hn/3)) $((2*hn/3)) $((hn-1))"
+        hsamp=$(for o in $hoffs; do dd if=dl/host bs=65536 skip=$o count=1 2>/dev/null; done | sha256sum | cut -d' ' -f1)
+        host=$(printf '"hostRawSha256":"%s","hostRawBytes":%s,"hostZstBytes":%s,"hostSampleOffsets":[%s],"hostSampleSha256":"%s",' "$hraw" "$(stat -c %s dl/host)" "$(stat -c %s dl/host.zst)" "$(echo $hoffs | sed 's/ /,/g')" "$hsamp")
+        printf '{"build":"%s","channel":"'"$CH"'","codexVersion":"0.174.0","codexRawSha256":"%s","codexRawBytes":%s,"codexZstBytes":%s,"codexSampleOffsets":[%s],"codexSampleSha256":"%s",'"$host"'"unkernel":"%s","tmuxApks":[%s]}\n' \
           "$B" "$raw" "$(stat -c %s dl/codex)" "$(stat -c %s dl/codex.zst)" "$offj" "$samp" "$UNKERNEL_VERSION" "$apks" > $S/build.json
         [[ "$CH" =~ ^[a-z]+$ ]] || { echo "::error::bad channel '$CH'"; exit 1; }
         sed -i "s/__BUILD__/$B/g; s/__CHANNEL__/$CH/g" $S/index.html $S/app.js $S/sw.js

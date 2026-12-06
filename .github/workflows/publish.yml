@@ -51,7 +51,7 @@ jobs:
           # newest artifact of that name (not expired); main's is only ever uploaded after a green gate
           newest() { gh api "repos/$R/actions/artifacts?name=$1&per_page=20" -q '[.artifacts[]|select(.expired|not)]|sort_by(.created_at)|last|"\(.id) \(.workflow_run.id) \(.workflow_run.head_sha[:7]) \(.created_at) \(.workflow_run.head_sha)"'; }
           get() {   # $1 name, $2 dest
-            local a; a=$(newest "$1"); [ -n "$a" ] && [ "$a" != null ] || { echo "no $1 artifact yet"; return 1; }
+            local a; a=$(newest "$1"); case "$a" in ""|null|"null "*) echo "no $1 artifact yet"; return 1;; esac
             set -- "$1" "$2" $a
             echo "$1: artifact $3 from run $4 (${5}) at $6"; echo "| $1 | run $4 | ${5} | $6 |" >> "$GITHUB_STEP_SUMMARY"
             echo "SHA_${1#site-}=$7" >> "$GITHUB_ENV"

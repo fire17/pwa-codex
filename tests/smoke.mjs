@@ -88,6 +88,21 @@ try {
     console.log('INFO fast chat:', JSON.stringify({ ms: Date.now() - t, items: itF.slice(-3), rows, mock: MOCK.log.slice(-2) }));
     check('UI: home and chat render', homeOk && chatOk, JSON.stringify({ homeOk, chatOk }));
     check('chat: one Exec turn against the mock API shows the reply', itF.some((x) => x.c === 'user' && x.t === 'Say hello') && itF.some((x) => x.c === 'codex' && x.t === 'Hello from the mock') && rows >= 2, `${Date.now() - t} ms ${JSON.stringify(itF.slice(-2))}`);
+    // ---- code mode: codex-code-mode-host installed next to codex, runs as a codexN user, and one code-mode exec of pwd ----
+    const hst = (await page.evaluate(() => window.pwaCodex.ash(1, 'f=/usr/local/bin/codex-code-mode-host; stat -c "%a %U %s" $f; id -un; $f --help 2>&1 | head -3; echo rc=$?'))).stdout.trim();
+    const hdiag = await page.evaluate(() => { const d = window.pwaCodex.diag(); return { host: d.host, hostCheck: d.hostCheck, hostError: d.hostError, hostInstallMs: d.hostInstallMs }; });
+    console.log('INFO code-mode host:', JSON.stringify({ hst, hdiag }));
+    check('code-mode host installed next to codex (0755 root) and runs as codex1 (--help)', /^755 root \d+/.test(hst) && /\ncodex1\n/.test(hst) && /listen|Usage|grpc/i.test(hst) && hdiag.host === 'ok', hst.replace(/\n/g, ' | ').slice(0, 300));
+    const cmCwd = '/home/codex1/work';
+    await page.evaluate((cfg) => window.pwaCodex.sh(`cat > /home/codex1/.chF/config.toml <<'EOF_CFG'\n${cfg}\nEOF_CFG`), mockConfig(MOCK.url, ['[features]', 'code_mode = true', 'code_mode_only = true']));
+    await page.evaluate(() => window.pwaCodex.setTestEnv({ CODEX_HOME: '/home/codex1/.chF', OPENAI_API_KEY: 'dummy-not-a-real-key-0000' }));
+    const cid = await page.evaluate(() => { const id = window.pwaCodex.newChat(); window.pwaCodex.setEngine(id, 'exec'); return id; });
+    const tc = Date.now();
+    await page.evaluate((id) => window.pwaCodex.sendMsg(id, 'code mode: run pwd'), cid);
+    let itM = [];
+    for (let i = 0; i < 90; i++) { itM = await page.evaluate((id) => window.pwaCodex.items(id), cid); if (itM.some((x) => x.c === 'codex' || x.c === 'error')) break; await page.waitForTimeout(500); }
+    console.log('INFO code-mode exec:', JSON.stringify({ ms: Date.now() - tc, items: itM.slice(-3), mock: MOCK.log.filter((l) => /code mode/.test(l)).slice(-3) }));
+    check('code mode: one exec of pwd through codex-code-mode-host returns the real cwd', itM.some((x) => x.c === 'codex' && x.t.includes(cmCwd)) && !itM.some((x) => /code-mode host|Code Mode is unavailable/i.test(x.t || '')), `${Date.now() - tc} ms ${JSON.stringify(itM.slice(-2)).slice(0, 400)}`);
     await page.evaluate(() => window.pwaCodex.setTestEnv(null));
     check('no console errors', consoleErrors.length === 0, JSON.stringify(consoleErrors.slice(0, 5)));
   } else if (r1.stage === 'ready') {

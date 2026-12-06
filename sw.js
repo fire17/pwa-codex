@@ -6,7 +6,7 @@ const NS = CHANNEL === 'main' ? '' : '-' + CHANNEL;
 const CACHE = 'pwacodex' + NS + '-__BUILD__';
 const SHELL = ['./', 'index.html', 'app.js?v=__BUILD__', 'build.json?v=__BUILD__', 'manifest.webmanifest', 'icon.svg', 'icon-180.png',
   'icon-192.png', 'icon-512.png', 'icon-maskable-512.png', 'logo.svg', 'vendor/xterm.js', 'vendor/xterm.css', 'vendor/addon-fit.js', 'vendor/fzstd.mjs', 'unkernel/web.mjs', 'unkernel/_chunks/core.mjs', 'unkernel/unkernel.wasm', 'alpine.erofs'];
-// codex.zst (86 MB) is cached after the first download, so a lost Linux disk never means a second download.
+// codex.zst (86 MB) and codex-code-mode-host.zst are cached after the first download, so a lost Linux disk never means a second download.
 const KEEP = 'pwacodex-blobs' + NS;   // survives deploys; keyed by the build's codex sha in the URL query
 const NO_CACHE = /^$/;
 
@@ -50,12 +50,13 @@ async function handle(req) {
     try { const r = await fetch(req); const c = await caches.open(CACHE); c.put(req, r.clone()); return isolate(r); }
     catch { return isolate((await caches.match(req)) || (await caches.match('index.html'))); }
   }
-  if (/\/codex\.zst$/.test(url.pathname)) {
+  const blob = /\/(codex|codex-code-mode-host)\.zst$/.exec(url.pathname);
+  if (blob) {   // codex.zst and codex-code-mode-host.zst: kept across deploys, one copy of each (keyed by sha in the query)
     const kc = await caches.open(KEEP);
     const hit = await kc.match(req, { ignoreSearch: false });
     if (hit) return isolate(hit);
     const r = await fetch(req);
-    if (r.ok && r.status === 200) { const old = await kc.keys(); await Promise.all(old.map((k) => kc.delete(k))); kc.put(req, r.clone()).catch(() => {}); }
+    if (r.ok && r.status === 200) { const old = (await kc.keys()).filter((k) => new URL(k.url).pathname.endsWith('/' + blob[1] + '.zst')); await Promise.all(old.map((k) => kc.delete(k))); kc.put(req, r.clone()).catch(() => {}); }
     return isolate(r);
   }
   if (req.headers.has('range') && /\.erofs$/.test(url.pathname)) return isolate(await rangeFromCache(req, url));
